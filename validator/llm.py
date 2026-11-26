@@ -39,6 +39,8 @@ class BaseLLM:
     min_interval: float = 0.0          # пауза между вызовами (лимиты бесплатного тарифа)
     timeout: int = 300
     stats: list[CallStat] = field(default_factory=list)
+    fallbacks: list[str] = field(default_factory=list)   # запасные модели, если основная не отвечает
+    models_used: list[str] = field(default_factory=list)
     _last_call: float = 0.0
 
     provider = "base"
@@ -66,11 +68,17 @@ class BaseLLM:
             try:
                 text, usage = self._call(system, user)
                 self._last_call = time.time()
+                if self.model not in self.models_used:
+                    self.models_used.append(self.model)
                 self.stats.append(CallStat(stage, round(time.time() - t0, 1), *usage))
                 return text
             except _Retryable as e:
                 self._last_call = time.time()
-                if i == len(delays):
+                if i == len(delays) or (i >= 2 and self.fallbacks):
+                    if self.fallbacks:
+                        old, self.model = self.model, self.fallbacks.pop(0)
+                        log(f"  … {old} не отвечает ({e}); переключаюсь на запасную модель {self.model}")
+                        return self._call_with_retry(stage, system, user)
                     raise LLMError(f"[{stage}] не удалось после повторов: {e}") from e
                 delay = e.retry_after or delays[i]
                 log(f"  … {e}; повтор через {delay:.0f} с")
@@ -96,7 +104,7 @@ def _post(url: str, payload: dict, headers: dict, timeout: int) -> dict:
             return json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
         detail = e.read().decode("utf-8", errors="replace")[:1000]
-        if e.code in (429, 500, 502, 503, 504):
+        if e.code in (429, 500, 502, 503, 504) or (e.code == 403 and "SERVICE_DISABLED" not in detail):
             ra = e.headers.get("Retry-After")
             m = re.search(r'"retryDelay":\s*"(\d+)', detail)
             retry = float(ra) if ra and ra.isdigit() else (float(m.group(1)) + 1 if m else None)
@@ -204,7 +212,10 @@ def from_env() -> BaseLLM:
         key = os.environ["GEMINI_API_KEY"]
         if key.startswith("your_"):
             raise LLMError("В .env остался шаблонный GEMINI_API_KEY — вставьте свой ключ.")
-        return GeminiLLM(key, os.getenv("GEMINI_MODEL", "gemini-2.5-flash"), **common)
+        model = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+        fb = [m.strip() for m in os.getenv("GEMINI_FALLBACK_MODELS", "gemini-2.5-flash").split(",")
+              if m.strip() and m.strip() != model]
+        return GeminiLLM(key, model, fallbacks=fb, **common)
     if provider in ("", "openai", "ollama") and (os.getenv("OPENAI_API_KEY") or os.getenv("OLLAMA_MODEL")):
         if os.getenv("OLLAMA_MODEL") and not os.getenv("OPENAI_API_KEY"):
             base = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434").rstrip("/") + "/v1"

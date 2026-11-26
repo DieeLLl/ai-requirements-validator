@@ -58,7 +58,10 @@ def render(doc: Document, res: RunResult, llm: BaseLLM, agent_commit: str, cmdli
         ("Дата и время прогона", started.strftime("%d.%m.%Y %H:%M:%S") + " (Asia/Almaty, UTC+5)"),
         ("Длительность", f"{res.finished - res.started:.0f} с"),
         ("Провайдер LLM", esc(llm.provider)),
-        ("Модель", f"`{esc(llm.model)}`, temperature={llm.temperature}"),
+        ("Модель", " → ".join(f"`{esc(m)}`" for m in (llm.models_used or [llm.model])) +
+         f", temperature={llm.temperature}" +
+         (" (основная модель не ответила, агент автоматически переключился на запасную)"
+          if len(llm.models_used) > 1 else "")),
         ("Вызовов модели", f"{len(llm.stats)} (токены: вход {tokens_in or '—'}, выход {tokens_out or '—'})"),
         ("Версия агента", f"v{__version__}, коммит `{esc(agent_commit)}`"),
         ("Команда запуска", f"`{esc(cmdline)}`"),

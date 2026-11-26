@@ -84,6 +84,7 @@ def main(argv: list[str] | None = None) -> int:
     out.write_text(render(doc, res, llm, git_commit(), cmdline), encoding="utf-8")
     raw = to_json(res)
     raw["passport"] = {"document": doc.name, "sha256": doc.sha256, "model": llm.model,
+                       "models_used": llm.models_used,
                        "provider": llm.provider, "agent_version": __version__, "commit": git_commit(),
                        "calls": [s.__dict__ for s in llm.stats]}
     out.with_suffix(".json").write_text(json.dumps(raw, ensure_ascii=False, indent=2), encoding="utf-8")
