@@ -205,6 +205,34 @@ class StabilityTest(unittest.TestCase):
         self.assertTrue(out[f2.line_start - 1].startswith("* **Ф-2.** Новый текст."))
         self.assertEqual(out[row.line_start - 1], doc.lines[row.line_start - 1].text)  # таблицу не ломаем
         self.assertEqual(len(out), len(doc.lines))
+        raw = DOC.read_text(encoding="utf-8").splitlines()   # остальные строки байт в байт, с «  » в конце
+        self.assertEqual([x for i, x in enumerate(out) if i != f2.line_start - 1],
+                         [x for i, x in enumerate(raw) if i != f2.line_start - 1])
+
+
+class SelfConsistencyTest(unittest.TestCase):
+    @unittest.skipUnless(DOC.exists(), "нужен docs/requirements.md")
+    def test_votes_and_empty_row_quote(self):
+        """Регрессия QA 27.11: цитата «| | | |» давала «место не найдено», а одинаковые находки
+        без места не объединялись; повтор внутри одного прогона считался лишним голосом («4/2»)."""
+        from validator.pipeline import _loc, check_set_consistent
+        doc = load(DOC)
+        loc = _loc(doc, "| | | |")
+        self.assertTrue(loc.found)
+        self.assertEqual(doc.lines[loc.line_start - 1].text.strip().replace(" ", ""), "||||")
+
+        class Dup(BaseLLM):
+            provider = "mock"
+
+            def complete_json(self, stage, system, user):
+                same = {"criterion": "complete", "severity": "minor", "requirement_ids": [],
+                        "quotes": ["| | | |"], "problem": "В блоке согласующих пустая строка таблицы.", "fix": "Заполнить."}
+                return {"issues": [same, dict(same)], "coverage": []}
+
+        issues, _ = check_set_consistent(doc, Dup(model="m"), [], [], runs=2)
+        self.assertEqual(len(issues), 1)
+        self.assertEqual(issues[0].votes, "2/2")
+        self.assertNotIn("не найдено", issues[0].location)
 
 
 class RegressionTest(unittest.TestCase):

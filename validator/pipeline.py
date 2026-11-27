@@ -5,6 +5,7 @@ import json
 import re
 import time
 from dataclasses import asdict, dataclass, field
+from pathlib import Path
 
 from . import prompts
 from .llm import BaseLLM, LLMError, log
@@ -62,6 +63,12 @@ class RunResult:
 
 
 def _loc(doc: Document, quote: str) -> Location:
+    if quote and quote.count("|") >= 2 and not re.sub(r"[\s|]+", "", quote):
+        # модель процитировала пустую строку таблицы («| | |»): указываем первую такую строку документа
+        for ln in doc.lines:
+            t = ln.text.strip()
+            if t.count("|") >= 2 and not re.sub(r"[\s|]+", "", t):
+                return Location(True, ln.no, ln.no, ln.page, ln.section, exact=True)
     return doc.locate(quote) if quote else Location(found=False)
 
 
@@ -184,24 +191,25 @@ def check_set_consistent(doc: Document, llm: BaseLLM, reqs: list[Requirement], h
     """Самосогласованность: набор проверяется runs раз независимо, находки объединяются,
     у каждой отмечается, в скольких прогонах она повторилась."""
     merged: list[Issue] = []
+    seen_in: dict[int, set[int]] = {}   # id(находки) → в каких прогонах она встретилась
     cover: dict[str, dict] = {}
     for k in range(1, runs + 1):
         issues, coverage = check_set(doc, llm, reqs, hits, stage=f"set_{k}", label=f" (прогон {k}/{runs})")
         for it in issues:
             same = next((m for m in merged if _similar(doc, it, [m], threshold=0.42)), None)
             if same:
-                same.votes = str(int(same.votes or 1) + 1)
+                seen_in[id(same)].add(k)   # повтор внутри одного прогона голосом не считается
                 if SEV_ORDER[it.severity] < SEV_ORDER[same.severity]:
                     same.severity = it.severity
             else:
-                it.votes = "1"
+                seen_in[id(it)] = {k}
                 merged.append(it)
         for c in coverage:
             rid = str(c.get("requirement_id", ""))
             if rid and (rid not in cover or (c.get("covered_by") and not cover[rid].get("covered_by"))):
                 cover[rid] = c
     for m in merged:
-        m.votes = f"{m.votes}/{runs}"
+        m.votes = f"{len(seen_in[id(m)])}/{runs}"
     return merged, list(cover.values())
 
 
@@ -261,7 +269,12 @@ def _similar(doc: Document, cand: Issue, existing: list[Issue], threshold: float
     lines = _lines_of(doc, cand)
     a = cand.problem.lower()
     for e in existing:
-        if lines & _lines_of(doc, e) and difflib.SequenceMatcher(None, a, e.problem.lower()).ratio() >= threshold:
+        el = _lines_of(doc, e)
+        if lines and el:
+            same_place, thr = bool(lines & el), threshold
+        else:   # место не найдено хотя бы у одной находки: сравниваем только текст, строже
+            same_place, thr = not lines and not el, max(threshold, 0.75)
+        if same_place and difflib.SequenceMatcher(None, a, e.problem.lower()).ratio() >= thr:
             return True
     return False
 
@@ -446,6 +459,12 @@ def fixed_document(doc: Document, reqs: list[Requirement], rewrites: list[dict])
     """Копия документа, в которой однострочные требования заменены исправленными формулировками."""
     by_id = {r.id: r for r in reqs}
     out = [l.text for l in doc.lines]
+    try:   # берём исходные строки как есть: хвостовые «  » — это перенос строки в Markdown
+        raw = Path(doc.path).read_text(encoding="utf-8").splitlines()
+        if len(raw) == len(out) and all(x.rstrip() == y.rstrip() for x, y in zip(raw, out)):
+            out = raw
+    except (OSError, UnicodeDecodeError):
+        pass
     for w in rewrites:
         r = by_id[w["requirement_id"]]
         if r.line_start is None or r.line_start != r.line_end:
