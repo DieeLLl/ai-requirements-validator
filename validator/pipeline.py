@@ -422,7 +422,9 @@ def make_deliverables(doc: Document, llm: BaseLLM, reqs: list[Requirement], set_
                 for w in (data.get("rewrites") or []) if isinstance(w, dict)
                 and w.get("requirement_id") in by_id and str(w.get("new_text", "")).strip()][:25]
     tests = []
-    for n, t in enumerate([t for t in (data.get("tests") or []) if isinstance(t, dict)][:15], start=1):
+    complete = [t for t in (data.get("tests") or []) if isinstance(t, dict)
+                and all(str(t.get(k, "")).strip() for k in ("given", "when", "then"))]  # неполный тест-кейс бесполезен
+    for n, t in enumerate(complete[:15], start=1):
         tests.append({"id": f"TC-{n:02d}", "title": str(t.get("title", "")),
                       "requirement_ids": [x for x in (t.get("requirement_ids") or []) if x in by_id],
                       "given": str(t.get("given", "")), "when": str(t.get("when", "")), "then": str(t.get("then", ""))})
