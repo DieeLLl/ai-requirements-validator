@@ -70,6 +70,7 @@ class BaseLLM:
             try:
                 text, usage = self._call(system, user)
                 self._last_call = time.time()
+                self._switches = 0   # лимит переключений — на один запрос, а не на весь прогон
                 if self.model not in self.models_used:
                     self.models_used.append(self.model)
                 self.stats.append(CallStat(stage, round(time.time() - t0, 1), *usage))

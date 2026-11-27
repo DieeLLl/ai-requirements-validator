@@ -117,6 +117,20 @@ class OfflineTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             Path(d, "r.md").write_text(md, encoding="utf-8")
 
+    def test_quota_exhausted_in_second_run(self):
+        """Регрессия (чужое ТЗ 28.11): лимит Gemini кончился на повторной проверке — отчёт строится по прогону 1."""
+        from validator.llm import LLMError
+
+        class Tired(MockLLM):
+            def complete_json(self, stage, system, user):
+                if stage.endswith("_r2") or stage == "set_2":
+                    raise LLMError(f"[{stage}] не удалось после повторов: HTTP 429")
+                return super().complete_json(stage, system, user)
+
+        res = run(load(DOC), Tired(model="mock"), segmentation="llm")
+        self.assertTrue(any(r.issues for r in res.requirements))
+        self.assertTrue(res.set_issues)
+
     def test_parse_json(self):
         self.assertEqual(parse_json('```json\n{"a": 1}\n```'), {"a": 1})
         self.assertEqual(normalize("**Ф-1.** Тест — ёж"), "ф-1. тест - еж")

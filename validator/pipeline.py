@@ -159,7 +159,12 @@ def check_each_voted(doc: Document, llm: BaseLLM, reqs: list[Requirement], hits:
         log(f"[2/4] Повторная независимая проверка требований (прогон {k}/{runs})…")
         for r in reqs:
             r.status = "unchecked"
-        check_each(doc, llm, reqs, hits, batch=batch, label=f"_r{k}")
+        try:
+            check_each(doc, llm, reqs, hits, batch=batch, label=f"_r{k}")
+        except LLMError as e:   # лимит модели исчерпан — оставляем результат первого прогона, а не роняем отчёт
+            log(f"      повторная проверка прервана ({e}); используются результаты прогона 1")
+            runs = k - 1
+            break
         for r in reqs:
             merged, status0 = first[r.id]
             for it in r.issues:
@@ -177,7 +182,7 @@ def check_each_voted(doc: Document, llm: BaseLLM, reqs: list[Requirement], hits:
     for r in reqs:
         r.issues, r.status = first[r.id]
         for i in r.issues:
-            i.votes = f"{len(votes.get(id(i), {1}))}/{runs}"
+            i.votes = f"{len(votes.get(id(i), {1}))}/{runs}" if runs > 1 else ""
         r.issues.sort(key=lambda i: SEV_ORDER[i.severity])
 
 
@@ -229,7 +234,14 @@ def check_set_consistent(doc: Document, llm: BaseLLM, reqs: list[Requirement], h
     seen_in: dict[int, set[int]] = {}   # id(находки) → в каких прогонах она встретилась
     cover: dict[str, dict] = {}
     for k in range(1, runs + 1):
-        issues, coverage = check_set(doc, llm, reqs, hits, stage=f"set_{k}", label=f" (прогон {k}/{runs})")
+        try:
+            issues, coverage = check_set(doc, llm, reqs, hits, stage=f"set_{k}", label=f" (прогон {k}/{runs})")
+        except LLMError as e:
+            if k == 1:
+                raise
+            log(f"      повторная проверка набора прервана ({e}); используются результаты прогона 1")
+            runs = k - 1
+            break
         for it in issues:
             same = next((m for m in merged if _similar(doc, it, [m], threshold=0.42)), None)
             if same:
