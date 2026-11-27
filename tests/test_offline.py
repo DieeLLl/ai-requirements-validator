@@ -198,6 +198,14 @@ class CrossCheckTest(unittest.TestCase):
                 self.assertEqual(got.count(r), 1, r)
             self.assertEqual(got.count("scenario_not_in_acceptance"), 2)   # Ф-2 (возврат, снятие) и Ф-4
 
+    def test_db_sizes_are_not_status_codes(self):
+        """Регрессия (чужое ТЗ 27.11): varchar(500) в схеме БД принимался за неописанный код ответа 500."""
+        from validator.crosscheck import run_crosschecks
+        spec = "# БД\nstatus_id  int  NOT NULL  Статус\nmessage  varchar(500)  NO  Текст ответа\n"
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d, "db.md"); p.write_text(spec, encoding="utf-8")
+            self.assertNotIn("undescribed_code", {f.rule for f in run_crosschecks(load(p))})
+
     def test_rules_quiet_when_documented(self):
         """Правила 11–16 молчат, если документ закрывает соответствующий пробел."""
         from validator.crosscheck import run_crosschecks

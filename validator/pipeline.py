@@ -323,7 +323,7 @@ def add_coverage_issue(doc: Document, reqs: list[Requirement], set_issues: list[
     unc = [r for r in reqs if r.type == "functional" and not (cov.get(r.id) or {}).get("covered_by")]
     if not unc or not coverage:
         return 0
-    names = ", ".join(r.doc_id or r.id for r in unc)
+    names = ", ".join(dict.fromkeys(r.doc_id or r.id for r in unc))   # без повторов одинаковых ID
     issue = Issue(criterion="verifiable", severity="major", quote=unc[0].quote,
                   problem=f"Критерии приёмки не покрывают функциональные требования: {names}. "
                           f"По документу нельзя проверить эти правила при приёмке.",

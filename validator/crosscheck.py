@@ -191,8 +191,8 @@ def run_crosschecks(doc: Document) -> list[Finding]:
     for l in L:
         if HEAD.match(l.text) or not re.search(r"результат|код|status|ответ", l.text, re.I):
             continue
-        if re.search(r"bit|бит|знак|₸|тенге", l.text, re.I):
-            continue
+        if re.search(r"bit|бит|знак|₸|тенге|varchar|char\s*\(|decimal|numeric|timestamp|\bint\b|integer\s*\(", l.text, re.I):
+            continue   # размеры полей БД (varchar(500)) — не коды ответа
         for m in re.finditer(r"(?<![\d.,])(?<!\d )([1-5]\d\d)(?![\d.,]|\s\d)", l.text):
             code = m.group(1)
             if code in described or code in seen_codes:
