@@ -153,7 +153,7 @@ class CrossCheckTest(unittest.TestCase):
 """
         with tempfile.TemporaryDirectory() as d:
             p = Path(d, "spec.md"); p.write_text(spec, encoding="utf-8")
-            rules = sorted({f.rule for f in run_crosschecks(load(p))})
+            rules = sorted({f.rule for f in run_crosschecks(load(p))} - {"no_version", "lifecycle_gap"})
         self.assertEqual(rules, ["content_type_no_body", "get_modifies", "status_section_mismatch",
                                  "success_with_error", "type_mismatch", "undescribed_code", "units_mix"])
 
@@ -175,7 +175,7 @@ class CrossCheckTest(unittest.TestCase):
                "```json\n{\"status\":\"OK\"}\n```\n#### 400. Bad request\nОшибка валидации.\n"
         with tempfile.TemporaryDirectory() as d:
             p = Path(d, "ok.md"); p.write_text(spec, encoding="utf-8")
-            self.assertEqual(run_crosschecks(load(p)), [])
+            self.assertEqual([f for f in run_crosschecks(load(p)) if f.rule != "no_version"], [])
 
     def test_nfr_month_and_data_rules(self):
         """Правила 8–10: срок без условий измерения, критерий приёмки против правила месяца,
@@ -213,6 +213,27 @@ class CrossCheckTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             p = Path(d, "db.md"); p.write_text(spec, encoding="utf-8")
             self.assertNotIn("undescribed_code", {f.rule for f in run_crosschecks(load(p))})
+
+    def test_lifecycle_goals_version(self):
+        """Правила 17–19: пропуски жизненного цикла, неизмеримые цели, нет версии — и молчат, если всё описано."""
+        from validator.crosscheck import run_crosschecks
+        bad = ("# ТЗ\n## Цели\nЦель — повышение продуктивности студентов.\n## Функции\n"
+               "* Регистрация и авторизация пользователя по логину и паролю.\n"
+               "* Задачи хранятся в локальной памяти и синхронизируются с сервером.\n* Оплата подписки картой.\n")
+        good = ("# ТЗ, версия 1.2 от 01.11.2026\n## Цели\nЦель — повышение доли задач в срок с 40% до 60%.\n## Функции\n"
+                "* Регистрация и авторизация пользователя по логину и паролю.\n* Восстановление пароля по e-mail.\n"
+                "* Выход из аккаунта удаляет токен.\n* Задачи хранятся в локальной памяти и синхронизируются с сервером.\n"
+                "* Без интернета задачи доступны офлайн.\n* Оплата подписки картой; при неуспешной оплате — повтор.\n")
+        with tempfile.TemporaryDirectory() as d:
+            p, q = Path(d, "bad.md"), Path(d, "good.md")
+            p.write_text(bad, encoding="utf-8"); q.write_text(good, encoding="utf-8")
+            got = [f.rule for f in run_crosschecks(load(p))]
+            self.assertEqual(got.count("lifecycle_gap"), 4, got)
+            self.assertIn("goals_unmeasurable", got)
+            self.assertIn("no_version", got)
+            self.assertFalse({"lifecycle_gap", "goals_unmeasurable", "no_version"} & {f.rule for f in run_crosschecks(load(q))})
+        if DOC.exists():   # документ организаторов: логина нет — пропусков жизненного цикла не ищем
+            self.assertNotIn("lifecycle_gap", {f.rule for f in run_crosschecks(load(DOC))})
 
     def test_rules_quiet_when_documented(self):
         """Правила 11–16 молчат, если документ закрывает соответствующий пробел."""

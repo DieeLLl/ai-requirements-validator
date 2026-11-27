@@ -283,5 +283,8 @@ def judge_prompt(numbered_doc: str, findings_block: str) -> str:
 Замечания (id | место | серьёзность | цитата | описание):
 {findings_block}
 
-Ответ — JSON: {{"verdicts": [{{"id": "F1", "keep": true, "severity": "major", "duplicate_of": "", "reason": "кратко"}}]}}
+Если замечание вызвано артефактом извлечения текста (символ из заголовка, разрыв строки, номер страницы) —
+поставь artifact=true.
+
+Ответ — JSON: {{"verdicts": [{{"id": "F1", "keep": true, "artifact": false, "severity": "major", "duplicate_of": "", "reason": "кратко"}}]}}
 Верни вердикт для каждого id из списка."""

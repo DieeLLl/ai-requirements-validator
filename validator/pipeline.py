@@ -490,8 +490,10 @@ def judge_pass(doc: Document, llm: BaseLLM, reqs: list[Requirement], set_issues:
             i = by.get(str(v.get("id", "")).strip())
             if i is None:
                 continue
-            if v.get("keep") is False and not (i.votes or "").startswith(("2/", "3/")) or \
-                    (v.get("keep") is False and str(v.get("duplicate_of", "")).strip()):
+            protected = re.search(r"верси|приоритет|ранжир", i.problem, re.I)   # документные требования IEEE 830
+            if not protected and (v.get("keep") is False and not (i.votes or "").startswith(("2/", "3/")) or
+                                  (v.get("keep") is False and (str(v.get("duplicate_of", "")).strip()
+                                                               or v.get("artifact") is True))):
                 dropped.add(id(i))
                 continue
             sev = str(v.get("severity", "")).lower().strip()
@@ -508,6 +510,10 @@ def judge_pass(doc: Document, llm: BaseLLM, reqs: list[Requirement], set_issues:
     return len(dropped), changed
 
 
+_TYPO = re.compile(r"орфограф|грамматич|опечатк|падеж|согласовани\w* (числ|род)|пропущено (служебное )?слово|"
+                   r"ошибк\w* в названии", re.I)
+
+
 def calibrate(issues: list[Issue]) -> int:
     """Единые правила серьёзности поверх оценки модели (раздел 6 ТЗ: критичны непроверяемые,
     противоречивые и неполные формулировки). Детерминированные находки не трогаем."""
@@ -517,7 +523,9 @@ def calibrate(issues: list[Issue]) -> int:
             continue
         text = f"{i.problem} {i.fix}"
         new = i.severity
-        if _CONTRA.search(text) or (i.criterion == "verifiable" and _UNTEST.search(text)):
+        if _TYPO.search(text) and not _CONTRA.search(text):
+            new = "minor"   # опечатки и грамматика не блокируют разработку
+        elif _CONTRA.search(text) or (i.criterion == "verifiable" and _UNTEST.search(text)):
             new = "critical"
         elif i.criterion in ("conforming", "ranked", "modifiable") and not _CONTRA.search(text):
             new = "minor" if i.severity != "minor" else i.severity
