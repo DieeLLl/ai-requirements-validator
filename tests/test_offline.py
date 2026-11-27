@@ -141,6 +141,17 @@ class CrossCheckTest(unittest.TestCase):
         self.assertEqual(rules, ["content_type_no_body", "get_modifies", "status_section_mismatch",
                                  "success_with_error", "type_mismatch", "undescribed_code", "units_mix"])
 
+    def test_units_rule_not_deduped_by_unrelated_issue(self):
+        """Регрессия: ключевое слово «цент» совпадало с «процент» в чужом замечании."""
+        from validator.pipeline import Issue, add_crosschecks
+        doc = load(DOC)
+        other = Issue(criterion="verifiable", severity="major",
+                      quote="Хранить идентификатор карты, месяц, идентификатор операции, сумму покупки в тиынах",
+                      problem="Не указан 95-й процентиль времени обработки.", fix="Добавить метрику.")
+        issues = [other]
+        add_crosschecks(doc, [], issues)
+        self.assertTrue(any(i.source == "rule" and "единицах" in i.problem for i in issues))
+
     def test_no_false_positives_on_clean_spec(self):
         from validator.crosscheck import run_crosschecks
         spec = "# API\n| Поле | Значение |\n| --- | --- |\n| **Method** | PUT |\n| **Description** | Сохранение |\n" \
