@@ -50,6 +50,14 @@ class MockLLM(BaseLLM):
                                 "quotes": ["Месяц определяется по дате совершения покупки", "Февральский счётчик вырос на 4 000 ₸"],
                                 "problem": "Ф-2 vs приёмка 2", "fix": "Исправить"}],
                     "coverage": [{"requirement_id": "R-01", "covered_by": [], "note": "нет границ"}]}
+        if stage == "critic":
+            return {"issues": [
+                {"criterion": "complete", "severity": "major", "requirement_ids": [],
+                 "quotes": ["передать последние четыре цифры карты и сумму при достижении порога"],
+                 "problem": "Не определён текст push и маскирование данных карты.", "fix": "Описать шаблон push."},
+                {"criterion": "complete", "severity": "critical", "requirement_ids": [],
+                 "quotes": ["Этой фразы в документе нет совсем"],
+                 "problem": "Выдуманный дефект.", "fix": "—"}]}
         if stage == "verdict":
             return {"development_ready": True, "testing_ready": False, "rationale": "Тест.",
                     "top_fixes": [{"priority": 1, "requirement_ids": ["R-02"], "action": "Исправить Ф-2"}]}
@@ -77,6 +85,14 @@ class OfflineTest(unittest.TestCase):
         llm = MockLLM(model="mock")
         res = run(doc, llm)
         self.assertEqual(len(res.requirements), 4)
+        rules = {i.problem.split(" ")[0] for i in res.set_issues if i.source == "rule"}
+        self.assertTrue(any("единиц" in i.problem for i in res.set_issues if i.source == "rule"))
+        self.assertTrue(any("amount" in i.problem for i in res.set_issues if i.source == "rule"))
+        critic = [i for i in res.set_issues if i.source == "critic"]
+        self.assertEqual(len(critic), 1)                      # выдуманная цитата отброшена
+        self.assertTrue(critic[0].verified)
+        # GET уже найден моделью (R-04) — правило не должно дублировать его
+        self.assertFalse(any(i.source == "rule" and "GET" in i.problem for i in res.set_issues))
         self.assertFalse(res.verdict["development_ready"])  # страховка при критичных
         md = render(doc, res, llm, "test", "python main.py x y")
         for h in ["Паспорт прогона", "Как агент нарезал", "Проверка каждого", "Проверка всего набора",
@@ -88,6 +104,51 @@ class OfflineTest(unittest.TestCase):
     def test_parse_json(self):
         self.assertEqual(parse_json('```json\n{"a": 1}\n```'), {"a": 1})
         self.assertEqual(normalize("**Ф-1.** Тест — ёж"), "ф-1. тест - еж")
+
+
+class CrossCheckTest(unittest.TestCase):
+    def test_generic_rules_on_synthetic_spec(self):
+        from validator.crosscheck import run_crosschecks
+        spec = """# API
+## Метод
+| Поле | Значение |
+| :--- | :--- |
+| **Method** | GET |
+| **Description** | Создание платежа |
+### Запрос
+| Parameter | Format |
+| :--- | :--- |
+| `sum` | integer |
+* Content-Type: application/json
+* Тело не используется.
+### Ответ
+Если результат 200 или 202 — успешный.
+| Parameter | Format |
+| :--- | :--- |
+| `sum` | string |
+Сумма хранится в копейках, лимит задаётся в рублях.
+#### 200. OK
+```json
+{"status":"ERROR"}
+```
+#### 403. Forbidden
+Для чужого счёта возвращается 404.
+**404**
+"""
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d, "spec.md"); p.write_text(spec, encoding="utf-8")
+            rules = sorted({f.rule for f in run_crosschecks(load(p))})
+        self.assertEqual(rules, ["content_type_no_body", "get_modifies", "status_section_mismatch",
+                                 "success_with_error", "type_mismatch", "undescribed_code", "units_mix"])
+
+    def test_no_false_positives_on_clean_spec(self):
+        from validator.crosscheck import run_crosschecks
+        spec = "# API\n| Поле | Значение |\n| --- | --- |\n| **Method** | PUT |\n| **Description** | Сохранение |\n" \
+               "| Parameter | Format |\n| --- | --- |\n| `sum` | integer |\nСумма 1 000 тенге.\n#### 200. OK\n" \
+               "```json\n{\"status\":\"OK\"}\n```\n#### 400. Bad request\nОшибка валидации.\n"
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d, "ok.md"); p.write_text(spec, encoding="utf-8")
+            self.assertEqual(run_crosschecks(load(p)), [])
 
 
 class RegressionTest(unittest.TestCase):

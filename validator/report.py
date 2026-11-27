@@ -29,6 +29,9 @@ def crit_name(key: str, table: dict) -> str:
     return f"{other[key][0]} ({other[key][1]})" if key in other else key
 
 
+SRC_RU = {"llm": "LLM", "rule": "правило", "critic": "2-й проход"}
+
+
 def _loc(i: Issue) -> str:
     return esc(i.location) + ("" if i.verified else " ⚠︎")
 
@@ -121,14 +124,14 @@ def render(doc: Document, res: RunResult, llm: BaseLLM, agent_commit: str, cmdli
     w("Критерии ISO 29148 §5.2.6 и IEEE 830 §4.3: " + "; ".join(v[0] for v in SET_CRITERIA.values()) + ".\n")
     w("### 4.1. Дефекты набора\n")
     if res.set_issues:
-        w("| # | Критерий | Серьёзность | Связанные требования | Место и цитаты | Дефект | Как исправить |")
-        w("| :-: | :--- | :--- | :--- | :--- | :--- | :--- |")
+        w("| # | Критерий | Серьёзность | Источник | Связанные требования | Место и цитаты | Дефект | Как исправить |")
+        w("| :-: | :--- | :--- | :--- | :--- | :--- | :--- | :--- |")
         for k, i in enumerate(res.set_issues, start=1):
             places = [f"{_loc(i)}: «{esc(i.quote)}»"] if i.quote else [esc(i.location)]
             places += [f"{esc(q['location'])}{'' if q['verified'] else ' ⚠︎'}: «{esc(q['quote'])}»"
                        for q in i.extra_quotes]
             w(f"| S-{k:02d} | {esc(crit_name(i.criterion, SET_CRITERIA))} | {SEV_RU[i.severity]} | "
-              f"{', '.join(i.requirement_ids) or 'документ'} | {'<br>'.join(places)} | {esc(i.problem)} | "
+              f"{SRC_RU.get(i.source, i.source)} | {', '.join(i.requirement_ids) or 'документ'} | {'<br>'.join(places)} | {esc(i.problem)} | "
               f"{esc(i.fix)} |")
     else:
         w("Дефектов уровня набора не выявлено.")
@@ -161,6 +164,9 @@ def render(doc: Document, res: RunResult, llm: BaseLLM, agent_commit: str, cmdli
     w(f"| Всего нарушений | **{len(every)}** |")
     w(f"| 🔴 критичных / 🟠 существенных / 🟡 незначительных | "
       f"{sev['critical']} / {sev['major']} / {sev['minor']} |")
+    src = Counter(i.source for i in res.set_issues)
+    w(f"| Источник замечаний к набору: LLM / перекрёстные правила / 2-й проход | "
+      f"{src['llm']} / {src['rule']} / {src['critic']} |")
     w(f"| Срабатываний автоматических правил | {len(res.rule_hits)} |\n")
     by_crit = Counter(i.criterion for i in every)
     if by_crit:
@@ -202,5 +208,8 @@ def render(doc: Document, res: RunResult, llm: BaseLLM, agent_commit: str, cmdli
       "- «⚠︎» — модель привела цитату, которая найдена в документе неточно; место определено по ближайшему совпадению.\n"
       "- Серьёзность: 🔴 критичный — блокирует разработку/тестирование; 🟠 существенный — двусмысленность, "
       "пропущенный сценарий, лишнее проектное решение; 🟡 незначительный — оформление.\n"
+      "- Источник замечания к набору: «LLM» — проверка набора моделью; «правило» — детерминированная перекрёстная "
+      "проверка без LLM (единицы, типы полей, HTTP-семантика, коды ответов); «2-й проход» — независимый "
+      "повторный просмотр моделью по чек-листу типовых дефектов (принимается только с подтверждённой цитатой).\n"
       "- Полные данные прогона (JSON) сохранены рядом с отчётом.")
     return "\n".join(out) + "\n"

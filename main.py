@@ -41,6 +41,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("input", nargs="?", help="документ требований: .pdf, .md, .txt, .docx")
     ap.add_argument("output", nargs="?", help="файл отчёта (.md); рядом сохраняется .json")
     ap.add_argument("--batch", type=int, default=10, help="требований в одном запросе проверки (по умолч. 10)")
+    ap.add_argument("--no-critic", action="store_true", help="без второго (критического) прохода модели")
     ap.add_argument("--env", default=".env", help="путь к .env (по умолч. ./.env)")
     ap.add_argument("--list-models", action="store_true", help="показать доступные модели Gemini и выйти")
     ap.add_argument("--version", action="version", version=f"req-validator {__version__}")
@@ -81,7 +82,7 @@ def main(argv: list[str] | None = None) -> int:
 
     log(f"Модель: {llm.provider} / {llm.model}")
     try:
-        res = run(doc, llm, batch=args.batch)
+        res = run(doc, llm, batch=args.batch, critic=not args.no_critic)
     except LLMError as e:
         log(f"Ошибка LLM: {e}")
         if "SERVICE_DISABLED" in str(e):

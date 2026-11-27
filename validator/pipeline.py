@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 from dataclasses import asdict, dataclass, field
 
 from . import prompts
-from .llm import BaseLLM, log
+from .llm import BaseLLM, LLMError, log
 from .loader import Document, Location
+from .crosscheck import run_crosschecks
 from .rules import RuleHit, hits_in_range, run_rules
 
 SEV_ORDER = {"critical": 0, "major": 1, "minor": 2}
@@ -172,6 +174,94 @@ def check_set(doc: Document, llm: BaseLLM, reqs: list[Requirement], hits: list[R
     return issues, coverage
 
 
+def _all_issues(reqs: list[Requirement], set_issues: list[Issue]) -> list[Issue]:
+    return [i for r in reqs for i in r.issues] + list(set_issues)
+
+
+def _lines_of(doc: Document, i: Issue) -> set[int]:
+    out = set()
+    for q in [i.quote] + [x.get("quote", "") for x in i.extra_quotes]:
+        loc = _loc(doc, q)
+        if loc.found and loc.line_start:
+            out.update(range(loc.line_start, (loc.line_end or loc.line_start) + 1))
+    return out
+
+
+def _duplicate(doc: Document, lines: set[int], keywords: list[str], existing: list[Issue]) -> bool:
+    """Дубль правила: уже есть замечание о тех же строках, в описании которого есть ключевое слово правила.
+    Цитату не учитываем: в ней слово может встречаться, хотя замечание о другом."""
+    for e in existing:
+        if lines & _lines_of(doc, e):
+            text = (e.problem + " " + e.fix).lower()
+            if any(k.lower() in text for k in keywords):
+                return True
+    return False
+
+
+def _similar(doc: Document, cand: Issue, existing: list[Issue], threshold: float = 0.55) -> bool:
+    """Дубль находки 2-го прохода: те же строки и похожее по смыслу описание."""
+    import difflib
+    lines = _lines_of(doc, cand)
+    a = cand.problem.lower()
+    for e in existing:
+        if lines & _lines_of(doc, e) and difflib.SequenceMatcher(None, a, e.problem.lower()).ratio() >= threshold:
+            return True
+    return False
+
+
+def add_crosschecks(doc: Document, reqs: list[Requirement], set_issues: list[Issue]) -> int:
+    """Детерминированные перекрёстные проверки; добавляет только то, чего ещё нет."""
+    log("[3+] Перекрёстные проверки (без LLM)…")
+    by_line = {}
+    for r in reqs:
+        for n in range((r.line_start or 0), (r.line_end or r.line_start or 0) + 1):
+            by_line.setdefault(n, r.id)
+    added = 0
+    for f in run_crosschecks(doc):
+        if _duplicate(doc, set(f.lines), f.keywords, _all_issues(reqs, set_issues)):
+            continue
+        locs = [_loc(doc, q) for q in f.quotes]
+        set_issues.append(Issue(
+            criterion=f.criterion, severity=f.severity, quote=f.quotes[0], problem=f.problem, fix=f.fix,
+            location=locs[0].label(), verified=locs[0].found and locs[0].exact, source="rule",
+            requirement_ids=sorted({by_line[n] for n in f.lines if n in by_line}),
+            extra_quotes=[{"quote": q, "location": l.label(), "verified": l.found and l.exact}
+                          for q, l in zip(f.quotes[1:], locs[1:])]))
+        added += 1
+    log(f"      добавлено находок: {added}")
+    return added
+
+
+def critic_pass(doc: Document, llm: BaseLLM, reqs: list[Requirement], set_issues: list[Issue]) -> int:
+    """Второй, независимый проход модели по чек-листу типовых дефектов: ищет только пропущенное."""
+    log("[3++] Критический второй проход (поиск пропущенного)…")
+    existing = _all_issues(reqs, set_issues)
+    found = "\n".join(f"- {', '.join(i.requirement_ids) or 'документ'} | {i.location} | {i.problem[:160]}"
+                      for i in existing) or "—"
+    data = llm.complete_json("critic", prompts.SYSTEM,
+                             prompts.critic_prompt(doc.numbered_text(), _reqs_block(reqs), found))
+    ids = {r.id for r in reqs}
+    added = 0
+    for it in (data.get("issues") or [])[:8]:
+        quotes = [q for q in (it.get("quotes") or []) if isinstance(q, str) and q.strip()]
+        if not quotes:
+            continue
+        located = [{"quote": q, "location": (l := _loc(doc, q)).label(), "verified": l.found and l.exact} for q in quotes]
+        if not any(x["verified"] for x in located):
+            continue  # без подтверждённой цитаты не принимаем
+        cand = Issue(criterion=it.get("criterion") or "complete", severity=_sev(it.get("severity")),
+                     quote=located[0]["quote"], problem=it.get("problem") or "", fix=it.get("fix") or "",
+                     location=located[0]["location"], verified=located[0]["verified"], source="critic",
+                     requirement_ids=[i for i in (it.get("requirement_ids") or []) if i in ids],
+                     extra_quotes=located[1:])
+        if _similar(doc, cand, _all_issues(reqs, set_issues)):
+            continue
+        set_issues.append(cand)
+        added += 1
+    log(f"      новых находок: {added}")
+    return added
+
+
 def make_verdict(llm: BaseLLM, reqs: list[Requirement], set_issues: list[Issue]) -> dict:
     log("[4/4] Итог и приоритеты исправлений…")
     compact = {
@@ -196,7 +286,7 @@ def make_verdict(llm: BaseLLM, reqs: list[Requirement], set_issues: list[Issue])
     return v
 
 
-def run(doc: Document, llm: BaseLLM, batch: int = 10) -> RunResult:
+def run(doc: Document, llm: BaseLLM, batch: int = 10, critic: bool = True) -> RunResult:
     t0 = time.time()
     hits = run_rules(doc)
     log(f"[0/4] Документ: {doc.name}, строк: {len(doc.lines)}, срабатываний правил: {len(hits)}")
@@ -205,6 +295,13 @@ def run(doc: Document, llm: BaseLLM, batch: int = 10) -> RunResult:
         raise RuntimeError("Модель не выделила ни одного требования — проверьте документ/модель.")
     check_each(doc, llm, reqs, hits, batch=batch)
     set_issues, coverage = check_set(doc, llm, reqs, hits)
+    add_crosschecks(doc, reqs, set_issues)
+    if critic:
+        try:
+            critic_pass(doc, llm, reqs, set_issues)
+        except LLMError as e:  # второй проход — улучшение, а не обязательный шаг
+            log(f"      критический проход пропущен: {e}")
+    set_issues.sort(key=lambda i: SEV_ORDER[i.severity])
     verdict = make_verdict(llm, reqs, set_issues)
     return RunResult(reqs, set_issues, coverage, hits, verdict, t0, time.time())
 
