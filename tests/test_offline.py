@@ -3,6 +3,7 @@
 Запуск: python -m unittest discover -s tests
 Отчёт этого теста НЕ является отчётом для сдачи — он проверяет только механику.
 """
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -63,6 +64,11 @@ class MockLLM(BaseLLM):
                 {"criterion": "complete", "severity": "critical", "requirement_ids": [],
                  "quotes": ["Этой фразы в документе нет совсем"],
                  "problem": "Выдуманный дефект.", "fix": "—"}]}
+        if stage == "judge":   # «судья»: отбрасывает одно замечание, остальные оставляет
+            ids = re.findall(r"^(F\d+) \|", user, flags=re.M)
+            return {"verdicts": [{"id": f, "keep": "Выдуманный" not in user.split(f + " |", 1)[1].split("\n", 1)[0]
+                                  and "Сохранение через GET" not in user.split(f + " |", 1)[1].split("\n", 1)[0],
+                                  "severity": ""} for f in ids]}
         if stage == "verdict":
             return {"development_ready": True, "testing_ready": False, "rationale": "Тест.",
                     "top_fixes": [{"priority": 1, "requirement_ids": ["R-02"], "action": "Исправить Ф-2"}]}
@@ -102,6 +108,8 @@ class OfflineTest(unittest.TestCase):
         # GET уже найден моделью (R-04) — правило не должно дублировать его
         self.assertFalse(any(i.source == "rule" and "GET" in i.problem for i in res.set_issues))
         self.assertFalse(res.verdict["development_ready"])  # страховка при критичных
+        # «судья» хотел отбросить «Сохранение через GET», но находка подтверждена обоими прогонами (2/2) и сохранена
+        self.assertTrue(all(i.votes for r in res.requirements for i in r.issues))  # у находок есть голоса
         md = render(doc, res, llm, "test", "python main.py x y")
         for h in ["Паспорт прогона", "Как агент нарезал", "Проверка каждого", "Проверка всего набора",
                   "Сводка", "Итог"]:

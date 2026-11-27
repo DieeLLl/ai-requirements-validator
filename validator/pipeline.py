@@ -1,6 +1,7 @@
 """Конвейер проверки: разбиение → проверка каждого требования → проверка набора → итог."""
 from __future__ import annotations
 
+import difflib
 import json
 import re
 import time
@@ -146,16 +147,50 @@ def extract_llm(doc: Document, llm: BaseLLM) -> list[Requirement]:
     return reqs
 
 
+def check_each_voted(doc: Document, llm: BaseLLM, reqs: list[Requirement], hits: list[RuleHit],
+                     batch: int = 10, runs: int = 2) -> None:
+    """Проверка каждого требования runs раз независимо; находки объединяются с голосами («2/2»)."""
+    check_each(doc, llm, reqs, hits, batch=batch)
+    if runs < 2:
+        return
+    first = {r.id: (list(r.issues), r.status) for r in reqs}
+    votes: dict[int, set[int]] = {id(i): {1} for r in reqs for i in r.issues}
+    for k in range(2, runs + 1):
+        log(f"[2/4] Повторная независимая проверка требований (прогон {k}/{runs})…")
+        for r in reqs:
+            r.status = "unchecked"
+        check_each(doc, llm, reqs, hits, batch=batch, label=f"_r{k}")
+        for r in reqs:
+            merged, status0 = first[r.id]
+            for it in r.issues:
+                same = next((m for m in merged if difflib.SequenceMatcher(
+                    None, it.problem.lower(), m.problem.lower()).ratio() >= 0.42
+                    or (m.criterion == it.criterion and _lines_of(doc, m) & _lines_of(doc, it))), None)
+                if same:
+                    votes[id(same)].add(k)
+                    if SEV_ORDER[it.severity] < SEV_ORDER[same.severity]:
+                        same.severity = it.severity
+                else:
+                    votes[id(it)] = {k}
+                    merged.append(it)
+            first[r.id] = (merged, "defects" if merged else (r.status if r.status != "unchecked" else status0))
+    for r in reqs:
+        r.issues, r.status = first[r.id]
+        for i in r.issues:
+            i.votes = f"{len(votes.get(id(i), {1}))}/{runs}"
+        r.issues.sort(key=lambda i: SEV_ORDER[i.severity])
+
+
 def check_each(doc: Document, llm: BaseLLM, reqs: list[Requirement], hits: list[RuleHit],
-               batch: int = 10) -> None:
+               batch: int = 10, label: str = "") -> None:
     chunks = [reqs[i:i + batch] for i in range(0, len(reqs), batch)]
     for n, chunk in enumerate(chunks, start=1):
         log(f"[2/4] Проверка требований: пакет {n}/{len(chunks)} ({chunk[0].id}…{chunk[-1].id})")
-        _check_chunk(doc, llm, chunk, hits, f"check_{n}")
+        _check_chunk(doc, llm, chunk, hits, f"check_{n}{label}")
     missing = [r for r in reqs if r.status == "unchecked"]
     if missing:
         log(f"      повторный запрос для пропущенных: {', '.join(r.id for r in missing)}")
-        _check_chunk(doc, llm, missing, hits, "check_retry")
+        _check_chunk(doc, llm, missing, hits, f"check_retry{label}")
     for r in reqs:
         if r.status == "unchecked":
             log(f"      ! модель не вернула результат для {r.id}")
@@ -394,6 +429,85 @@ _UNTEST = re.compile(r"непровер|нельзя провер|невозмо
                      r"отсутству\w* метрик|не задан\w* (порог|значени|метрик)", re.I)
 
 
+def dedupe_levels(doc: Document, reqs: list[Requirement], set_issues: list[Issue]) -> int:
+    """Одно замечание не выдаётся дважды: внутри требования (одинаковая суть разной серьёзности) и как
+    замечание к набору, повторяющее замечание к отдельному требованию (оставляем более серьёзное)."""
+    removed = 0
+    for r in reqs:
+        kept: list[Issue] = []
+        for i in sorted(r.issues, key=lambda x: SEV_ORDER[x.severity]):
+            if any(difflib.SequenceMatcher(None, i.problem.lower(), k.problem.lower()).ratio() >= 0.5 for k in kept):
+                removed += 1
+                continue
+            kept.append(i)
+        r.issues = kept
+    req_issues = _all_issues(reqs, [])
+    out = []
+    for s in set_issues:
+        if s.source == "rule":
+            out.append(s)
+            continue
+        twin = next((i for i in req_issues if _lines_of(doc, s) & _lines_of(doc, i) and
+                     difflib.SequenceMatcher(None, s.problem.lower(), i.problem.lower()).ratio() >= 0.45), None)
+        if twin:
+            removed += 1
+            if s.extra_quotes:   # замечание к набору связывает несколько мест — оно информативнее
+                if SEV_ORDER[twin.severity] < SEV_ORDER[s.severity]:
+                    s.severity = twin.severity
+                for r in reqs:
+                    r.issues = [i for i in r.issues if i is not twin]
+                    if not r.issues and r.status == "defects":
+                        r.status = "ok"
+                req_issues = [i for i in req_issues if i is not twin]
+            else:
+                if SEV_ORDER[s.severity] < SEV_ORDER[twin.severity]:
+                    twin.severity = s.severity
+                continue
+        same = next((o for o in out if o.source != "rule" and _similar(doc, s, [o], threshold=0.5)), None)
+        if same:
+            removed += 1
+            continue
+        out.append(s)
+    set_issues[:] = out
+    return removed
+
+
+def judge_pass(doc: Document, llm: BaseLLM, reqs: list[Requirement], set_issues: list[Issue]) -> tuple[int, int]:
+    """Модель-«судья»: проверяет каждую находку LLM (правила не трогает), отбрасывает ложные и повторы,
+    поправляет серьёзность. Сомнительное оставляет."""
+    log("[3+++] Проверка находок «судьёй» (фильтр шума)…")
+    items = [(f"F{n}", i) for n, i in enumerate((i for i in _all_issues(reqs, set_issues) if i.source != "rule"), 1)]
+    if not items:
+        return 0, 0
+    dropped, changed = set(), 0
+    for start in range(0, len(items), 40):
+        part = items[start:start + 40]
+        block = "\n".join(f"{fid} | {i.location} | {i.severity} | «{i.quote[:160]}» | {i.problem[:260]}"
+                          for fid, i in part)
+        data = llm.complete_json("judge", prompts.SYSTEM, prompts.judge_prompt(doc.numbered_text(), block))
+        by = {fid: i for fid, i in part}
+        for v in data.get("verdicts") or []:
+            i = by.get(str(v.get("id", "")).strip())
+            if i is None:
+                continue
+            if v.get("keep") is False and not (i.votes or "").startswith(("2/", "3/")) or \
+                    (v.get("keep") is False and str(v.get("duplicate_of", "")).strip()):
+                dropped.add(id(i))
+                continue
+            sev = str(v.get("severity", "")).lower().strip()
+            if sev in SEV_ORDER and sev != i.severity:
+                i.severity_llm = i.severity_llm or i.severity
+                i.severity = sev
+                changed += 1
+    for r in reqs:
+        r.issues = [i for i in r.issues if id(i) not in dropped]
+        if not r.issues and r.status == "defects":
+            r.status = "ok"
+    set_issues[:] = [i for i in set_issues if id(i) not in dropped]
+    log(f"      отброшено: {len(dropped)}, серьёзность исправлена: {changed}")
+    return len(dropped), changed
+
+
 def calibrate(issues: list[Issue]) -> int:
     """Единые правила серьёзности поверх оценки модели (раздел 6 ТЗ: критичны непроверяемые,
     противоречивые и неполные формулировки). Детерминированные находки не трогаем."""
@@ -512,11 +626,14 @@ def run(doc: Document, llm: BaseLLM, batch: int = 10, critic: bool = True, runs:
     reqs, seg_mode = extract(doc, llm, segmentation)
     if not reqs:
         raise RuntimeError("Модель не выделила ни одного требования — проверьте документ/модель.")
-    check_each(doc, llm, reqs, hits, batch=batch)
+    check_each_voted(doc, llm, reqs, hits, batch=batch, runs=min(runs, 2))
     if runs > 1:
         set_issues, coverage = check_set_consistent(doc, llm, reqs, hits, runs=runs)
     else:
         set_issues, coverage = check_set(doc, llm, reqs, hits)
+    n_dup = dedupe_levels(doc, reqs, set_issues)
+    if n_dup:
+        log(f"      убрано повторов между уровнями: {n_dup}")
     add_crosschecks(doc, reqs, set_issues)
     n_rule = add_rule_issues(doc, reqs, set_issues, hits) + add_coverage_issue(doc, reqs, set_issues, coverage)
     if n_rule:
@@ -526,6 +643,12 @@ def run(doc: Document, llm: BaseLLM, batch: int = 10, critic: bool = True, runs:
             critic_pass(doc, llm, reqs, set_issues)
         except LLMError as e:  # второй проход — улучшение, а не обязательный шаг
             log(f"      критический проход пропущен: {e}")
+    if critic:   # «судья» — улучшение качества; при сбое модели отчёт строится без него
+        try:
+            if judge_pass(doc, llm, reqs, set_issues)[0]:
+                add_crosschecks(doc, reqs, set_issues)   # правило могло быть погашено отброшенной находкой
+        except LLMError as e:
+            log(f"      проверка «судьёй» пропущена: {e}")
     n_cal = calibrate(_all_issues(reqs, set_issues))
     if n_cal:
         log(f"      серьёзность откалибрована по единым правилам: {n_cal}")
