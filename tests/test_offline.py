@@ -145,6 +145,9 @@ class OfflineTest(unittest.TestCase):
         self.assertTrue(any(r.issues for r in res.requirements))
         self.assertTrue(res.set_issues)
 
+    def test_parse_json_strips_thinking(self):
+        self.assertEqual(parse_json('<think>сначала {подумаю}</think>\n{"a": 1}'), {"a": 1})
+
     def test_parse_json(self):
         self.assertEqual(parse_json('```json\n{"a": 1}\n```'), {"a": 1})
         self.assertEqual(normalize("**Ф-1.** Тест — ёж"), "ф-1. тест - еж")

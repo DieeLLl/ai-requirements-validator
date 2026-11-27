@@ -208,7 +208,7 @@ class OpenAICompatLLM(BaseLLM):
 
 
 def parse_json(text: str) -> dict:
-    t = text.strip()
+    t = re.sub(r"<think>.*?</think>", "", text, flags=re.S).strip()   # «размышления» reasoning-моделей (Qwen3, DeepSeek-R1)
     t = re.sub(r"^```(?:json)?\s*|\s*```$", "", t)
     try:
         obj = json.loads(t)
