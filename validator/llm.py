@@ -41,6 +41,7 @@ class BaseLLM:
     stats: list[CallStat] = field(default_factory=list)
     fallbacks: list[str] = field(default_factory=list)   # запасные модели, если основная не отвечает
     models_used: list[str] = field(default_factory=list)
+    models_failed: list[str] = field(default_factory=list)  # модели, на которых пришлось переключиться
     _last_call: float = 0.0
 
     provider = "base"
@@ -77,6 +78,8 @@ class BaseLLM:
                 if i == len(delays) or (i >= 2 and self.fallbacks):
                     if self.fallbacks:
                         old, self.model = self.model, self.fallbacks.pop(0)
+                        if old not in self.models_failed:
+                            self.models_failed.append(old)
                         log(f"  … {old} не отвечает ({e}); переключаюсь на запасную модель {self.model}")
                         return self._call_with_retry(stage, system, user)
                     raise LLMError(f"[{stage}] не удалось после повторов: {e}") from e
@@ -219,7 +222,9 @@ def from_env() -> BaseLLM:
     if provider in ("", "openai", "ollama") and (os.getenv("OPENAI_API_KEY") or os.getenv("OLLAMA_MODEL")):
         if os.getenv("OLLAMA_MODEL") and not os.getenv("OPENAI_API_KEY"):
             base = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434").rstrip("/") + "/v1"
-            return OpenAICompatLLM("", os.environ["OLLAMA_MODEL"], base, **common)
+            llm = OpenAICompatLLM("", os.environ["OLLAMA_MODEL"], base, **common)
+            llm.provider = "Ollama (локально)"
+            return llm
         return OpenAICompatLLM(os.environ["OPENAI_API_KEY"], os.getenv("OPENAI_MODEL", "gpt-4o-mini"),
                                os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1"), **common)
     raise LLMError("Не найден ключ LLM. Скопируйте .env.example в .env и укажите GEMINI_API_KEY "

@@ -90,5 +90,65 @@ class OfflineTest(unittest.TestCase):
         self.assertEqual(normalize("**Ф-1.** Тест — ёж"), "ф-1. тест - еж")
 
 
+class RegressionTest(unittest.TestCase):
+    """Регрессии по итогам QA (27.11.2026)."""
+
+    def _cli(self, *args):
+        import subprocess, sys
+        env = {"PATH": "/usr/bin:/bin", "GEMINI_API_KEY": "test", "LLM_MIN_INTERVAL": "0"}
+        return subprocess.run([sys.executable, str(ROOT / "main.py"), *args, "--env", "/nonexistent"],
+                              capture_output=True, text=True, env=env, cwd=ROOT)
+
+    def test_cli_guards(self):
+        with tempfile.TemporaryDirectory() as d:
+            doc = Path(d, "req.md"); doc.write_text("# Т\n\nФ-1. Требование.\n", encoding="utf-8")
+            cases = [((str(doc), str(doc)), "совпадает"),            # не перезаписывать документ
+                     ((str(doc), str(Path(d, "r.json"))), ".md"),    # не затирать отчёт JSON-ом
+                     ((d, str(Path(d, "r.md"))), "папка"),           # папка вместо файла
+                     ((str(doc), str(Path(d, "r.md")), "--batch", "0"), "--batch")]
+            for args, msg in cases:
+                r = self._cli(*args)
+                self.assertEqual(r.returncode, 2, args)
+                self.assertIn(msg, r.stderr, args)
+                self.assertNotIn("Traceback", r.stderr, args)
+            self.assertEqual(doc.read_text(encoding="utf-8"), "# Т\n\nФ-1. Требование.\n")
+
+    def test_fallback_records_failed_model(self):
+        import validator.llm as L
+
+        class Flaky(L.BaseLLM):
+            provider = "t"
+
+            def _call(self, s, u):
+                if self.model == "bad":
+                    raise L._Retryable("HTTP 403")
+                return '{"ok": 1}', (1, 1)
+
+        orig = L.time.sleep
+        L.time.sleep = lambda x: None
+        try:
+            llm = Flaky(model="bad", fallbacks=["good"])
+            self.assertEqual(llm.complete_json("x", "s", "u"), {"ok": 1})
+        finally:
+            L.time.sleep = orig
+        self.assertEqual((llm.models_used, llm.models_failed), (["good"], ["bad"]))
+
+    def test_docx_input(self):
+        import docx
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d, "r.docx")
+            doc = docx.Document()
+            doc.add_heading("Функциональные требования", level=2)
+            doc.add_paragraph("Ф-1. Порог от 1 000 до 1 000 000 тенге.")
+            t = doc.add_table(rows=1, cols=2)
+            t.rows[0].cells[0].text, t.rows[0].cells[1].text = "REST type", "GET"
+            doc.save(p)
+            loaded = load(p)
+            loc = loaded.locate("Порог от 1 000 до 1 000 000 тенге")
+            self.assertTrue(loc.found and loc.exact)
+            self.assertIn("Функциональные требования", loc.section)
+            self.assertTrue(loaded.locate("REST type | GET").found)
+
+
 if __name__ == "__main__":
     unittest.main()

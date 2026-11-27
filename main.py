@@ -61,6 +61,17 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if not args.input or not args.output:
         ap.error("нужно указать путь к документу и путь к отчёту")
+    if args.batch < 1:
+        ap.error("--batch должен быть не меньше 1")
+    src, out = Path(args.input), Path(args.output)
+    if src.exists() and not src.is_file():
+        ap.error(f"{src} — это папка, а нужен файл документа")
+    if out.suffix.lower() == ".json":
+        ap.error("отчёт пишется в Markdown: укажите путь с расширением .md (JSON сохраняется рядом автоматически)")
+    if src.exists() and out.exists() and src.resolve() == out.resolve():
+        ap.error("путь отчёта совпадает с путём документа — документ был бы перезаписан")
+    if out.exists() and out.is_dir():
+        ap.error(f"{out} — это папка; укажите путь к файлу отчёта, например {out}/report.md")
 
     try:
         doc = load(args.input)
@@ -73,18 +84,20 @@ def main(argv: list[str] | None = None) -> int:
         res = run(doc, llm, batch=args.batch)
     except LLMError as e:
         log(f"Ошибка LLM: {e}")
+        if "SERVICE_DISABLED" in str(e):
+            log("Gemini API не включён в Google-проекте этого ключа. Откройте ссылку activationUrl из ошибки выше, "
+                "нажмите Enable или создайте ключ заново на https://aistudio.google.com/apikey")
         if "404" in str(e) and hasattr(llm, "list_models"):
             log("Похоже, модель не найдена. Посмотрите доступные: python main.py --list-models "
                 "и укажите GEMINI_MODEL в .env")
         return 1
 
-    out = Path(args.output)
     out.parent.mkdir(parents=True, exist_ok=True)
     cmdline = "python main.py " + " ".join(shlex.quote(a) for a in (argv if argv is not None else sys.argv[1:]))
     out.write_text(render(doc, res, llm, git_commit(), cmdline), encoding="utf-8")
     raw = to_json(res)
     raw["passport"] = {"document": doc.name, "sha256": doc.sha256, "model": llm.model,
-                       "models_used": llm.models_used,
+                       "models_used": llm.models_used, "models_failed": llm.models_failed,
                        "provider": llm.provider, "agent_version": __version__, "commit": git_commit(),
                        "calls": [s.__dict__ for s in llm.stats]}
     out.with_suffix(".json").write_text(json.dumps(raw, ensure_ascii=False, indent=2), encoding="utf-8")

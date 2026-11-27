@@ -186,16 +186,36 @@ def load(path: str | Path) -> Document:
 
 
 def _read_pdf(p: Path) -> list[tuple[int | None, str]]:
+    """PDF → строки. Сначала pdftotext (poppler, лучше сохраняет пробелы), иначе pypdf."""
+    import shutil
+    import subprocess
+    out: list[tuple[int | None, str]] = []
+    if shutil.which("pdftotext"):
+        try:
+            text = subprocess.run(["pdftotext", "-layout", "-enc", "UTF-8", str(p), "-"],
+                                  capture_output=True, text=True, check=True, timeout=120).stdout
+            for pno, page in enumerate(text.split("\f"), start=1):
+                for t in page.splitlines():
+                    out.append((pno, re.sub(r"\s{3,}", "  ", t)))
+            if any(t.strip() for _, t in out):
+                return out
+        except (subprocess.SubprocessError, OSError):
+            out = []
     try:
         from pypdf import PdfReader
     except ImportError as e:  # pragma: no cover
         raise RuntimeError("Для PDF установите pypdf: pip install -r requirements.txt") from e
     reader = PdfReader(str(p))
-    out: list[tuple[int | None, str]] = []
     for pno, page in enumerate(reader.pages, start=1):
         text = page.extract_text() or ""
         for t in text.splitlines():
             out.append((pno, t))
+    words = [w for _, t in out for w in t.split()]
+    if words and sum(len(w) for w in words) / len(words) > 12:
+        import sys
+        print("ВНИМАНИЕ: текст PDF извлёкся без пробелов между словами (особенность вёрстки). "
+              "Для точности установите poppler (pdftotext): macOS — brew install poppler; "
+              "или передайте документ в .md/.docx.", file=sys.stderr)
     return out
 
 

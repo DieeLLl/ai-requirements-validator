@@ -60,8 +60,8 @@ def render(doc: Document, res: RunResult, llm: BaseLLM, agent_commit: str, cmdli
         ("Провайдер LLM", esc(llm.provider)),
         ("Модель", " → ".join(f"`{esc(m)}`" for m in (llm.models_used or [llm.model])) +
          f", temperature={llm.temperature}" +
-         (" (основная модель не ответила, агент автоматически переключился на запасную)"
-          if len(llm.models_used) > 1 else "")),
+         (" (не ответили: " + ", ".join(f"`{esc(m)}`" for m in llm.models_failed) +
+          "; агент автоматически переключился на запасную модель)" if llm.models_failed else "")),
         ("Вызовов модели", f"{len(llm.stats)} (токены: вход {tokens_in or '—'}, выход {tokens_out or '—'})"),
         ("Версия агента", f"v{__version__}, коммит `{esc(agent_commit)}`"),
         ("Команда запуска", f"`{esc(cmdline)}`"),
