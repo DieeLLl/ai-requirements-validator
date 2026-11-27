@@ -43,6 +43,7 @@ class BaseLLM:
     models_used: list[str] = field(default_factory=list)
     models_failed: list[str] = field(default_factory=list)  # модели, на которых пришлось переключиться
     _last_call: float = 0.0
+    _switches: int = 0
 
     provider = "base"
 
@@ -73,14 +74,18 @@ class BaseLLM:
                     self.models_used.append(self.model)
                 self.stats.append(CallStat(stage, round(time.time() - t0, 1), *usage))
                 return text
+            except _ModelGone as e:
+                # модель снята с обслуживания (404): сразу на следующую запасную, обратно в круг не возвращаем
+                if not self.fallbacks:
+                    raise
+                self._switch(f"{e}".split(":")[0], keep=False)
+                return self._call_with_retry(stage, system, user)
             except _Retryable as e:
                 self._last_call = time.time()
                 if i == len(delays) or (i >= 2 and self.fallbacks):
-                    if self.fallbacks:
-                        old, self.model = self.model, self.fallbacks.pop(0)
-                        if old not in self.models_failed:
-                            self.models_failed.append(old)
-                        log(f"  … {old} не отвечает ({e}); переключаюсь на запасную модель {self.model}")
+                    if self.fallbacks and self._switches < 12:
+                        # перегрузка временная: модель уходит в конец очереди и может пригодиться снова
+                        self._switch(str(e), keep=True)
                         return self._call_with_retry(stage, system, user)
                     raise LLMError(f"[{stage}] не удалось после повторов: {e}") from e
                 delay = e.retry_after or delays[i]
@@ -88,8 +93,24 @@ class BaseLLM:
                 time.sleep(delay)
         raise LLMError("unreachable")
 
+    def _switch(self, reason: str, keep: bool) -> None:
+        old, self.model = self.model, self.fallbacks.pop(0)
+        self._switches += 1
+        if keep:
+            self.fallbacks.append(old)
+        if old not in self.models_failed:
+            self.models_failed.append(old)
+        log(f"  … {old} не отвечает ({reason}); переключаюсь на запасную модель {self.model}")
+        if keep and self._switches % max(1, len(self.fallbacks) + 1) == 0:
+            log("  … все модели заняты, жду 45 с")
+            time.sleep(45)
+
     def _call(self, system: str, user: str) -> tuple[str, tuple[int | None, int | None]]:
         raise NotImplementedError
+
+
+class _ModelGone(LLMError):
+    """Модель недоступна (HTTP 404): её не стоит повторять."""
 
 
 class _Retryable(Exception):
@@ -112,6 +133,8 @@ def _post(url: str, payload: dict, headers: dict, timeout: int) -> dict:
             m = re.search(r'"retryDelay":\s*"(\d+)', detail)
             retry = float(ra) if ra and ra.isdigit() else (float(m.group(1)) + 1 if m else None)
             raise _Retryable(f"HTTP {e.code}", retry) from e
+        if e.code == 404:
+            raise _ModelGone(f"HTTP 404: {detail}") from e
         raise LLMError(f"HTTP {e.code}: {detail}") from e
     except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
         raise _Retryable(f"сеть: {e}") from e
@@ -215,8 +238,8 @@ def from_env() -> BaseLLM:
         key = os.environ["GEMINI_API_KEY"]
         if key.startswith("your_"):
             raise LLMError("В .env остался шаблонный GEMINI_API_KEY — вставьте свой ключ.")
-        model = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
-        fb = [m.strip() for m in os.getenv("GEMINI_FALLBACK_MODELS", "gemini-2.5-flash").split(",")
+        model = os.getenv("GEMINI_MODEL", "gemini-3.6-flash")
+        fb = [m.strip() for m in os.getenv("GEMINI_FALLBACK_MODELS", "gemini-3.5-flash,gemini-3.8-flash,gemini-3.5-flash-lite").split(",")
               if m.strip() and m.strip() != model]
         return GeminiLLM(key, model, fallbacks=fb, **common)
     if provider in ("", "openai", "ollama") and (os.getenv("OPENAI_API_KEY") or os.getenv("OLLAMA_MODEL")):
