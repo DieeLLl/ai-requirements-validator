@@ -342,7 +342,7 @@ def add_crosschecks(doc: Document, reqs: list[Requirement], set_issues: list[Iss
             by_line.setdefault(n, r.id)
     added = 0
     for f in run_crosschecks(doc):
-        if _duplicate(doc, set(f.lines), f.keywords, _all_issues(reqs, set_issues)):
+        if _duplicate(doc, set(f.dedupe_lines or f.lines), f.keywords, _all_issues(reqs, set_issues)):
             continue
         locs = [_loc(doc, q) for q in f.quotes]
         set_issues.append(Issue(

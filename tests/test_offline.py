@@ -169,6 +169,32 @@ class CrossCheckTest(unittest.TestCase):
             p = Path(d, "ok.md"); p.write_text(spec, encoding="utf-8")
             self.assertEqual(run_crosschecks(load(p)), [])
 
+    def test_nfr_month_and_data_rules(self):
+        """Правила 8–10: срок без условий измерения, критерий приёмки против правила месяца,
+        поле БД вне «Требований к данным». Проверяем срабатывание и отсутствие ложных."""
+        from validator.crosscheck import run_crosschecks
+        bad = ("# Т\n## Функциональные требования\n* Месяц определяется по дате совершения покупки.\n"
+               "## Нефункциональные требования\nОтвет приходит в течение секунды.\n"
+               "## Требования к данным\nХранить идентификатор карты.\n"
+               "## Критерии приемки\n| Условие | Действие | Результат |\n| --- | --- | --- |\n"
+               "| Покупка 31 марта | Провести 1 апреля | Учтена в апрельских расходах |\n"
+               "## API\n| Parameter | Format | Description | DB field |\n| --- | --- | --- | --- |\n"
+               "| `card` | string | Идентификатор карты | `card_id` |\n| `on` | integer | Признак включения | `on` |\n")
+        good = bad.replace("в течение секунды", "в течение секунды для 95% запросов (p95) при нагрузке 100 RPS") \
+                  .replace("Учтена в апрельских", "Учтена в мартовских") \
+                  .replace("Хранить идентификатор карты.", "Хранить идентификатор карты и признак включения.")
+        with tempfile.TemporaryDirectory() as d:
+            p, q = Path(d, "bad.md"), Path(d, "good.md")
+            p.write_text(bad, encoding="utf-8"); q.write_text(good, encoding="utf-8")
+            rules = {f.rule for f in run_crosschecks(load(p))}
+            self.assertTrue({"nfr_unmeasurable", "acceptance_month_mismatch", "db_field_not_in_data"} <= rules)
+            rules = {f.rule for f in run_crosschecks(load(q))}
+            self.assertFalse({"nfr_unmeasurable", "acceptance_month_mismatch", "db_field_not_in_data"} & rules)
+        if DOC.exists():   # на документе организаторов — ровно по одной находке каждого вида
+            got = [f.rule for f in run_crosschecks(load(DOC))]
+            for r in ("nfr_unmeasurable", "acceptance_month_mismatch", "db_field_not_in_data"):
+                self.assertEqual(got.count(r), 1, r)
+
 
 class StabilityTest(unittest.TestCase):
     def test_segmentation_is_deterministic_and_complete(self):

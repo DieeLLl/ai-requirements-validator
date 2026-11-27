@@ -7,7 +7,10 @@
   * Content-Type указан, а тело запроса не используется;
   * успешный код ответа (2xx) с телом ошибки;
   * раздел про один код ответа описывает другой код;
-  * код ответа упомянут, но нигде не описан.
+  * код ответа упомянут, но нигде не описан;
+  * нефункциональное требование со сроком/скоростью без условий измерения;
+  * критерий приёмки относит операцию не к тому месяцу, который задаёт правило «месяц по дате …»;
+  * поле API сохраняется в БД (столбец «DB field»), но не перечислено в «Требованиях к данным».
 Каждая находка ссылается на конкретные строки документа.
 """
 from __future__ import annotations
@@ -28,6 +31,7 @@ class Finding:
     problem: str
     fix: str
     keywords: list[str] = field(default_factory=list)   # для дедупликации с находками LLM
+    dedupe_lines: list[int] = field(default_factory=list)  # строки для поиска дублей (по умолчанию — lines)
 
 
 MAJOR_UNITS = r"тенге|₸|\bKZT\b|рубл|\bUSD\b|доллар|\bEUR\b|евро"
@@ -194,4 +198,105 @@ def run_crosschecks(doc: Document) -> list[Finding]:
                 f"Код ответа {code} упомянут, но нигде не описан: нет условия возврата и примера тела.",
                 f"Добавить раздел для кода {code} или убрать его из перечня.",
                 [code]))
+    # 8. Нефункциональное требование со сроком или скоростью, но без условий измерения
+    timing = re.compile(r"в течение\s+\w+|не более\s+\d+|не позднее|за\s+\d+\s*(мс|с\b|сек|секунд|минут|час)|"
+                        r"\d+\s*(мс|сек|секунд|минут)\b|быстр|мгновенн|своевременн|оперативн|в реальном времени", re.I)
+    measured = re.compile(r"процентил|перцентил|\bp\d{2}\b|\d+\s*%|доля|из\s+\d+\s+(событий|запросов)|"
+                          r"при нагрузке|нагрузк|\brps\b|\btps\b|запрос\w* в секунду|событий в секунду|"
+                          r"измеря|точк\w* отсч[её]та|\bsla\b|\bslo\b", re.I)
+    for l in L:
+        if HEAD.match(l.text) or "нефункцион" not in (l.section or "").lower() or not l.text.strip():
+            continue
+        if timing.search(l.text) and not measured.search(l.text):
+            out.append(Finding(
+                "nfr_unmeasurable", "verifiable", "critical", [l.no], [_short(l.text)],
+                "Нефункциональное требование задаёт срок или скорость, но не условия измерения: не указаны доля "
+                "событий (процентиль, например p95/p99), нагрузка, при которой норма действует, и точки отсчёта "
+                "времени. Требование нельзя однозначно проверить нагрузочным тестом.",
+                "Переписать измеримо, например: «95% событий (p95) передаются в push-сервис не позднее 60 с с момента "
+                "получения события сервисом расходов, 99% — не позднее <уточнить> с, при нагрузке до <уточнить> "
+                "событий/с».",
+                ["процентил", "метрик", "нагрузк", "измер", "p95", "sla"]))
+
+    # 9. Критерий приёмки относит операцию не к тому месяцу, который задаёт правило «месяц по дате …»
+    MONTHS = ["январ", "феврал", "март", "апрел", "ма[йяе]", "июн", "июл", "август", "сентябр", "октябр",
+              "ноябр", "декабр"]
+    def month_of(text: str):
+        for k, stem in enumerate(MONTHS):
+            if re.search(r"(?<![а-яё])" + stem + r"[а-яё]*", text.lower()):
+                return k
+        return None
+    basis_line = next((l for l in L if re.search(r"(месяц|период)\w*\s+(определя\w*|счита\w*)\s+по\s+дат\w*\s+"
+                                                   r"(совершени|проведени|операци|покупк|списани)", l.text, re.I)), None)
+    if basis_line:
+        by_purchase = re.search(r"по\s+дат\w*\s+(совершени|операци|покупк)", basis_line.text, re.I) is not None
+        in_acc, header_seen = False, False
+        for l in L:
+            h = HEAD.match(l.text)
+            if h:
+                in_acc = bool(re.search(r"критери\w*\s+при[её]м", h.group(1), re.I))
+                header_seen = False
+                continue
+            t = l.text.strip()
+            if not in_acc or not t.startswith("|") or set(t) <= set("|:- "):
+                continue
+            if not header_seen:
+                header_seen = True
+                continue
+            cells = _cells(t)
+            if len(cells) < 3:
+                continue
+            m_cond, m_act, m_res = month_of(cells[0]), month_of(cells[1]), month_of(cells[-1])
+            if None in (m_cond, m_act, m_res) or m_cond == m_act:
+                continue
+            expected = m_cond if by_purchase else m_act
+            if m_res != expected:
+                basis = "дате совершения покупки" if by_purchase else "дате проведения операции"
+                out.append(Finding(
+                    "acceptance_month_mismatch", "consistent", "critical", [l.no, basis_line.no],
+                    [_short(t), _short(basis_line.text)],
+                    f"Критерий приёмки противоречит функциональному требованию: по правилу месяц определяется по "
+                    f"{basis}, поэтому операция должна попасть в расходы другого месяца, чем указано в ожидаемом "
+                    f"результате. Разработчик и тестировщик получат взаимоисключающие требования.",
+                    "Согласовать правило и критерий приёмки: либо исправить ожидаемый результат (учесть сумму в "
+                    "месяце по выбранной дате), либо изменить правило определения месяца; добавить критерий на "
+                    "границу месяца.",
+                    ["противореч", "не соответств", "расходится", "феврал", "январ"], dedupe_lines=[l.no]))
+    # 10. Поле API пишется в БД, но не перечислено в «Требованиях к данным»
+    data_lines = [l for l in L if re.search(r"требовани\w*\s+к\s+данным", l.section or "", re.I)
+                  and not HEAD.match(l.text) and l.text.strip()]
+    data_text = " ".join(l.text.lower() for l in data_lines)
+    if data_text:
+        header, seen_fields = None, set()
+        for l in L:
+            t = l.text.strip()
+            if not t.startswith("|"):
+                header = None
+                continue
+            low = [c.lower() for c in _cells(t)]
+            if header is None:
+                db = next((i for i, c in enumerate(low) if re.fullmatch(r"db ?field|поле (бд|базы)|столбец бд", c)), None)
+                desc = next((i for i, c in enumerate(low) if c in ("description", "описание")), None)
+                name = next((i for i, c in enumerate(low) if c in ("parameter", "параметр", "поле", "field", "name")), None)
+                header = (db, desc, name) if db is not None and desc is not None and name is not None else False
+                continue
+            if not header or set(t) <= set("|:- "):
+                continue
+            db, desc, name = header
+            cells = _cells(t)
+            if len(cells) <= max(db, desc, name) or not cells[db] or cells[db] in ("—", "-"):
+                continue
+            words = [w for w in re.findall(r"[а-яё]{4,}", cells[desc].lower())]
+            missing = [w for w in words if w[:5] not in data_text]
+            if words and missing and cells[db] not in seen_fields:
+                seen_fields.add(cells[db])
+                out.append(Finding(
+                    "db_field_not_in_data", "complete", "major", [l.no, data_lines[0].no],
+                    [_short(t), _short(data_lines[0].text)],
+                    f"Поле «{cells[name]}» ({cells[desc]}) сохраняется в БД (DB field «{cells[db]}»), но в "
+                    f"«Требованиях к данным» не перечислено: состав хранимых данных неполон, неясно, где и как "
+                    f"хранится это значение.",
+                    f"Добавить «{cells[desc].lower()}» в «Требования к данным» (тип, допустимые значения, значение "
+                    f"по умолчанию) или убрать DB field из спецификации API.",
+                    [cells[name].lower(), cells[desc].lower()[:12]], dedupe_lines=[data_lines[0].no]))
     return out
