@@ -47,9 +47,22 @@ def findings(report: dict) -> list[dict]:
     return out
 
 
+def _norm(s: str) -> str:
+    return re.sub(r"\s+", " ", s.lower().replace("ё", "е"))
+
+
 def _match(f: dict, g: dict) -> bool:
-    near = {n + d for n in g["lines"] for d in (-1, 0, 1)}
-    return bool(f["lines"] & near) and any(re.search(k, f["text"]) for k in g["keywords"])
+    """Место совпадает (строка ±1, либо якорь — фрагмент текста документа — есть в цитате находки,
+    либо дефект о документе в целом) и в находке есть ключевое слово дефекта."""
+    if not any(re.search(k, f["text"]) for k in g["keywords"]):
+        return False
+    if g.get("lines"):
+        near = {n + d for n in g["lines"] for d in (-1, 0, 1)}
+        if f["lines"] & near:
+            return True
+    if g.get("anchors"):
+        return any(_norm(a) in _norm(f["text"]) for a in g["anchors"])
+    return not g.get("lines")   # дефект о документе в целом: достаточно ключевого слова
 
 
 def score(report: dict, golden: dict) -> dict:

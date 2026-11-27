@@ -117,6 +117,20 @@ class OfflineTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             Path(d, "r.md").write_text(md, encoding="utf-8")
 
+    def test_doc_level_duplicates_collapse(self):
+        """Регрессия: два замечания «нет версии документа» без места в документе выдавались оба."""
+        from validator.pipeline import Issue, dedupe_levels
+        doc = load(DOC)
+        a = Issue(criterion="modifiable", severity="minor", quote="", problem="Отсутствует явная версия документа и история.",
+                  fix="", location="документ в целом", verified=False)
+        b = Issue(criterion="modifiable", severity="minor", quote="", problem="В документе нет номера версии и истории изменений.",
+                  fix="", location="документ в целом", verified=False)
+        c = Issue(criterion="ranked", severity="minor", quote="", problem="Нет приоритетов требований.",
+                  fix="", location="документ в целом", verified=False)
+        issues = [a, b, c]
+        dedupe_levels(doc, [], issues)
+        self.assertEqual(len(issues), 2)
+
     def test_quota_exhausted_in_second_run(self):
         """Регрессия (чужое ТЗ 28.11): лимит Gemini кончился на повторной проверке — отчёт строится по прогону 1."""
         from validator.llm import LLMError

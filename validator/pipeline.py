@@ -302,8 +302,10 @@ def _lines_of(doc: Document, i: Issue) -> set[int]:
 def _duplicate(doc: Document, lines: set[int], keywords: list[str], existing: list[Issue]) -> bool:
     """Дубль правила: уже есть замечание о тех же строках, в описании которого есть ключевое слово правила.
     Цитату не учитываем: в ней слово может встречаться, хотя замечание о другом."""
+    doc_level = len(lines) >= len(doc.lines)   # правило о документе в целом (версия, приоритеты)
     for e in existing:
-        if lines & _lines_of(doc, e):
+        le = _lines_of(doc, e)
+        if lines & le or (doc_level and not le):
             text = (e.problem + " " + e.fix).lower()
             if any(k.lower() in text for k in keywords):
                 return True
@@ -441,6 +443,15 @@ _UNTEST = re.compile(r"непровер|нельзя провер|невозмо
                      r"отсутству\w* метрик|не задан\w* (порог|значени|метрик)", re.I)
 
 
+_DOC_TOPICS = ["верси", "приоритет", "идентификатор", "глоссари", "согласовани", "истори\w* изменени"]
+
+
+def _doc_topic(i: Issue) -> str | None:
+    """Тема замечания к документу в целом (без места): одинаковые темы — одно замечание."""
+    t = i.problem.lower()
+    return next((k for k in _DOC_TOPICS if re.search(k, t)), None)
+
+
 def dedupe_levels(doc: Document, reqs: list[Requirement], set_issues: list[Issue]) -> int:
     """Одно замечание не выдаётся дважды: внутри требования (одинаковая суть разной серьёзности) и как
     замечание к набору, повторяющее замечание к отдельному требованию (оставляем более серьёзное)."""
@@ -475,7 +486,9 @@ def dedupe_levels(doc: Document, reqs: list[Requirement], set_issues: list[Issue
                 if SEV_ORDER[s.severity] < SEV_ORDER[twin.severity]:
                     twin.severity = s.severity
                 continue
-        same = next((o for o in out if o.source != "rule" and _similar(doc, s, [o], threshold=0.5)), None)
+        topic = _doc_topic(s) if not _lines_of(doc, s) else None
+        same = next((o for o in out if (o.source != "rule" and _similar(doc, s, [o], threshold=0.5)) or
+                     (topic and not _lines_of(doc, o) and _doc_topic(o) == topic)), None)
         if same:
             removed += 1
             continue
@@ -539,7 +552,7 @@ def calibrate(issues: list[Issue]) -> int:
             new = "minor"   # опечатки и грамматика не блокируют разработку
         elif _CONTRA.search(text) or (i.criterion == "verifiable" and _UNTEST.search(text)):
             new = "critical"
-        elif i.criterion in ("conforming", "ranked", "modifiable") and not _CONTRA.search(text):
+        elif i.criterion in ("conforming", "ranked", "modifiable", "singular") and not _CONTRA.search(text):
             new = "minor" if i.severity != "minor" else i.severity
         if new != i.severity:
             i.severity_llm, i.severity = i.severity, new
