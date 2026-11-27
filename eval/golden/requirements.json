@@ -1,0 +1,32 @@
+{
+  "document": "docs/requirements.md",
+  "note": "Эталон составлен вручную по тексту документа организаторов. lines — где дефект проявляется; keywords — регулярные выражения, хотя бы одно должно встретиться в описании находки.",
+  "defects": [
+    {"id": "G01", "critical": true,  "title": "Критерий приёмки №2 противоречит Ф-2 (месяц по дате покупки, а счётчик — февраль)", "lines": [38, 64], "keywords": ["феврал", "дат\\w* (совершени|проведени)", "кп-2", "критери\\w* при[её]мк"]},
+    {"id": "G02", "critical": true,  "title": "Ф-3 («один push в месяц») противоречит Ф-4 (push «независимо от истории»)", "lines": [39, 40], "keywords": ["ф-3", "ф-4", "один push|максимум один|повторн"]},
+    {"id": "G03", "critical": true,  "title": "Сохранение порога через GET", "lines": [103, 104, 109], "keywords": ["\\bget\\b"]},
+    {"id": "G04", "critical": false, "title": "Description: «Сохранение порога» и одновременно «чтение порога»", "lines": [103], "keywords": ["чтени", "description|назначени|описани"]},
+    {"id": "G05", "critical": true,  "title": "Часть A требует чтения настроек, а метода чтения в API нет", "lines": [52, 103], "keywords": ["чтени|читает|получени\\w* настро"]},
+    {"id": "G06", "critical": true,  "title": "Код 200 с телом ERROR (ошибка валидации под успешным кодом)", "lines": [121, 162, 165, 171], "keywords": ["error", "200"]},
+    {"id": "G07", "critical": false, "title": "Раздел 403 описывает возврат 404", "lines": [175, 188, 189, 190], "keywords": ["404"]},
+    {"id": "G08", "critical": false, "title": "Код 201 упомянут, но не описан; заголовок «200 Created»", "lines": [151, 165], "keywords": ["201|created"]},
+    {"id": "G09", "critical": false, "title": "Не указан Prod URL", "lines": [108], "keywords": ["prod"]},
+    {"id": "G10", "critical": false, "title": "Нет Swagger/OpenAPI", "lines": [110], "keywords": ["swagger|openapi"]},
+    {"id": "G11", "critical": false, "title": "Суммы в тиынах и порог в тенге без правила пересчёта", "lines": [49], "keywords": ["тиын", "единиц"]},
+    {"id": "G12", "critical": false, "title": "amount: integer в запросе, string в ответе", "lines": [143, 156, 167], "keywords": ["amount", "string|тип"]},
+    {"id": "G13", "critical": false, "title": "enabled: integer в запросе, string в ответе", "lines": [144, 157, 167], "keywords": ["enabled", "string|тип"]},
+    {"id": "G14", "critical": false, "title": "Content-Type: application/json при неиспользуемом теле", "lines": [147, 148], "keywords": ["content-type|тело"]},
+    {"id": "G15", "critical": false, "title": "Признак включения (enabled) не входит в хранимые данные", "lines": [49], "keywords": ["enabled|признак\\w* включ|переключат"]},
+    {"id": "G16", "critical": true,  "title": "НФТ «в течение минуты» без метрики/процентиля/нагрузки", "lines": [46], "keywords": ["процентил|метрик|нагрузк|sla|измер|rps"]},
+    {"id": "G17", "critical": false, "title": "Раздел «Тестирование требований» не заполнен", "lines": [56, 57], "keywords": ["заполн|заглушк|тестирован"]},
+    {"id": "G18", "critical": false, "title": "Не указаны версия и дата документа", "lines": [68], "keywords": ["верси"]},
+    {"id": "G19", "critical": false, "title": "Чек-лист ревью не заполнен (Да / Нет)", "lines": [68, 70, 71, 72], "keywords": ["чек-лист|да ?/ ?нет|отмет"]},
+    {"id": "G20", "critical": false, "title": "Блок согласующих пуст", "lines": [89, 91], "keywords": ["согласу|ответствен|подпис"]},
+    {"id": "G21", "critical": true,  "title": "Критерии приёмки не покрывают Ф-1, Ф-3 (один push), Ф-4, возвраты, границы порога", "lines": [37, 39, 40, 61, 63, 64, 65], "keywords": ["покры|не провер\\w* критери|нет критери|отсутству\\w* критери"]},
+    {"id": "G22", "critical": false, "title": "Возврат по покупке прошлого (закрытого) месяца и после отправки push не описан", "lines": [38], "keywords": ["возврат"]},
+    {"id": "G23", "critical": false, "title": "Не определены текст push и маскирование данных карты", "lines": [39, 43], "keywords": ["текст|шаблон|маск|четыре цифры"]},
+    {"id": "G24", "critical": false, "title": "Поведение при выключенном уведомлении / обязательность amount при enabled=0", "lines": [37, 39, 119, 143, 144], "keywords": ["выключ|отключ|enabled ?= ?0|enabled=0"]},
+    {"id": "G25", "critical": false, "title": "Открытый перечень кодов «400, 401 и далее»", "lines": [151], "keywords": ["далее|перечень|открыт"]},
+    {"id": "G26", "critical": false, "title": "Часовой пояс/граница календарного месяца для лимита push (Ф-3) не определены", "lines": [39], "keywords": ["пояс|календарн|границ\\w* месяц"]}
+  ]
+}

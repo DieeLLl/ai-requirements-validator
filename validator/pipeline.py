@@ -28,6 +28,8 @@ class Issue:
     source: str = "llm"            # llm | rule
     requirement_ids: list[str] = field(default_factory=list)
     extra_quotes: list[dict] = field(default_factory=list)
+    votes: str = ""                # «2/2» — в скольких независимых прогонах найдено
+    severity_llm: str = ""         # исходная оценка модели, если код её откалибровал
 
 
 @dataclass
@@ -55,6 +57,8 @@ class RunResult:
     verdict: dict
     started: float
     finished: float
+    segmentation: str = "llm"
+    extras: dict = field(default_factory=dict)
 
 
 def _loc(doc: Document, quote: str) -> Location:
@@ -77,8 +81,34 @@ def _reqs_block(reqs: list[Requirement]) -> str:
         for r in reqs)
 
 
-def extract(doc: Document, llm: BaseLLM) -> list[Requirement]:
-    log("[1/4] Разбиение документа на требования…")
+def segment_deterministic(doc: Document) -> list[Requirement]:
+    from .segment import segment
+    reqs = []
+    for u in segment(doc):
+        loc = _loc(doc, u.quote)
+        reqs.append(Requirement(id="", doc_id=u.doc_id, section=u.section, type=u.type, quote=u.quote,
+                                summary=u.summary, location=loc.label(), line_start=loc.line_start or u.line,
+                                line_end=loc.line_end or u.line, verified=loc.found and loc.exact))
+    for i, r in enumerate(reqs, start=1):
+        r.id = f"R-{i:02d}"
+    return reqs
+
+
+def extract(doc: Document, llm: BaseLLM, mode: str = "auto") -> tuple[list[Requirement], str]:
+    """Нарезка: детерминированно по структуре документа; модель — если структуры нет."""
+    from .segment import MIN_UNITS
+    if mode in ("auto", "code"):
+        reqs = segment_deterministic(doc)
+        if len(reqs) >= MIN_UNITS or mode == "code":
+            log(f"[1/4] Нарезка по структуре документа (без LLM): требований {len(reqs)}, "
+                f"цитаты подтверждены: {sum(r.verified for r in reqs)}")
+            return reqs, "code"
+        log("      структура не распознана — нарезку выполнит модель")
+    return extract_llm(doc, llm), "llm"
+
+
+def extract_llm(doc: Document, llm: BaseLLM) -> list[Requirement]:
+    log("[1/4] Разбиение документа на требования (LLM)…")
     data = llm.complete_json("extract", prompts.SYSTEM, prompts.extract_prompt(doc.numbered_text()))
     raw = data.get("requirements") or data.get("items") or []
     reqs: list[Requirement] = []
@@ -149,9 +179,36 @@ def _check_chunk(doc: Document, llm: BaseLLM, chunk: list[Requirement], hits: li
         r.status = "defects" if r.issues else "ok"
 
 
-def check_set(doc: Document, llm: BaseLLM, reqs: list[Requirement], hits: list[RuleHit]):
-    log("[3/4] Проверка набора требований целиком…")
-    data = llm.complete_json("set", prompts.SYSTEM,
+def check_set_consistent(doc: Document, llm: BaseLLM, reqs: list[Requirement], hits: list[RuleHit],
+                         runs: int = 2):
+    """Самосогласованность: набор проверяется runs раз независимо, находки объединяются,
+    у каждой отмечается, в скольких прогонах она повторилась."""
+    merged: list[Issue] = []
+    cover: dict[str, dict] = {}
+    for k in range(1, runs + 1):
+        issues, coverage = check_set(doc, llm, reqs, hits, stage=f"set_{k}", label=f" (прогон {k}/{runs})")
+        for it in issues:
+            same = next((m for m in merged if _similar(doc, it, [m], threshold=0.42)), None)
+            if same:
+                same.votes = str(int(same.votes or 1) + 1)
+                if SEV_ORDER[it.severity] < SEV_ORDER[same.severity]:
+                    same.severity = it.severity
+            else:
+                it.votes = "1"
+                merged.append(it)
+        for c in coverage:
+            rid = str(c.get("requirement_id", ""))
+            if rid and (rid not in cover or (c.get("covered_by") and not cover[rid].get("covered_by"))):
+                cover[rid] = c
+    for m in merged:
+        m.votes = f"{m.votes}/{runs}"
+    return merged, list(cover.values())
+
+
+def check_set(doc: Document, llm: BaseLLM, reqs: list[Requirement], hits: list[RuleHit],
+              stage: str = "set", label: str = ""):
+    log(f"[3/4] Проверка набора требований целиком{label}…")
+    data = llm.complete_json(stage, prompts.SYSTEM,
                              prompts.set_prompt(doc.numbered_text(), _reqs_block(reqs), _hints_text(hits)))
     ids = {r.id for r in reqs}
     issues: list[Issue] = []
@@ -209,6 +266,60 @@ def _similar(doc: Document, cand: Issue, existing: list[Issue], threshold: float
     return False
 
 
+RULE_ISSUES = {  # какие срабатывания правил 4.3 становятся замечаниями к набору
+    "placeholder": ("complete", "minor", "Раздел или поле шаблона не заполнено: «{f}» — заглушка вместо содержания.",
+                    "Заполнить раздел содержанием или удалить его из документа."),
+    "empty_value": ("complete", "minor", "Не указано значение: {m}.", "Указать значение или пометить как «не применимо»."),
+    "empty_row": ("complete", "minor", "Пустая строка таблицы: не заполнены ответственные или данные.",
+                  "Заполнить строку (ФИО ответственных, подразделение) или удалить её."),
+    "empty_section": ("complete", "minor", "Раздел «{f}» пустой.", "Наполнить раздел или удалить его."),
+}
+
+
+def add_rule_issues(doc: Document, reqs: list[Requirement], set_issues: list[Issue], hits: list[RuleHit]) -> int:
+    """Заглушки и пустые поля из правил 4.3 оформляются замечаниями (если модель их ещё не отметила)."""
+    added = 0
+    for h in hits:
+        if h.rule not in RULE_ISSUES:
+            continue
+        crit, sev, problem, fix = RULE_ISSUES[h.rule]
+        text = problem.format(f=h.fragment.strip(), m=h.message)
+        ln = doc.lines[h.line_no - 1].text
+        kw = [w for w in re.findall(r"[A-Za-zА-Яа-яЁё]{4,}", h.fragment.lower())][:3] or [h.fragment.lower()]
+        if _duplicate(doc, set(range(h.line_no - 4, h.line_no + 2)), kw + ["заполн", "пуст", "не указан", "шаблон"],
+                      _all_issues(reqs, set_issues)):
+            continue
+        quote = re.sub(r"\s+", " ", re.sub(r"[*`|]+", " ", ln)).strip()[:140]
+        k = h.line_no - 2
+        while not re.sub(r"[\s|:\-]+", "", quote) and k >= 0:   # пустая строка таблицы → её заголовок
+            quote = re.sub(r"\s+", " ", re.sub(r"[*`|]+", " ", doc.lines[k].text)).strip()[:140]
+            k -= 1
+        loc = _loc(doc, quote)
+        set_issues.append(Issue(criterion=crit, severity=sev, quote=quote, problem=text, fix=fix,
+                                location=loc.label(), verified=loc.found and loc.exact, source="rule"))
+        added += 1
+    return added
+
+
+def add_coverage_issue(doc: Document, reqs: list[Requirement], set_issues: list[Issue], coverage: list[dict]) -> int:
+    """Функциональные правила без критериев приёмки — один дефект набора (проверяемость набора)."""
+    cov = {str(c.get("requirement_id")): c for c in coverage}
+    unc = [r for r in reqs if r.type == "functional" and not (cov.get(r.id) or {}).get("covered_by")]
+    if not unc or not coverage:
+        return 0
+    names = ", ".join(r.doc_id or r.id for r in unc)
+    issue = Issue(criterion="verifiable", severity="major", quote=unc[0].quote,
+                  problem=f"Критерии приёмки не покрывают функциональные требования: {names}. "
+                          f"По документу нельзя проверить эти правила при приёмке.",
+                  fix="Добавить критерии приёмки (исходные условия — действие — ожидаемый результат) для каждого "
+                      "правила, включая граничные значения и сценарии ошибок; см. тест-кейсы в приложении Б.",
+                  location=unc[0].location, verified=unc[0].verified, source="rule",
+                  requirement_ids=[r.id for r in unc],
+                  extra_quotes=[{"quote": r.quote, "location": r.location, "verified": r.verified} for r in unc[1:4]])
+    set_issues.append(issue)
+    return 1
+
+
 def add_crosschecks(doc: Document, reqs: list[Requirement], set_issues: list[Issue]) -> int:
     """Детерминированные перекрёстные проверки; добавляет только то, чего ещё нет."""
     log("[3+] Перекрёстные проверки (без LLM)…")
@@ -262,6 +373,89 @@ def critic_pass(doc: Document, llm: BaseLLM, reqs: list[Requirement], set_issues
     return added
 
 
+_CONTRA = re.compile(r"противореч|конфликт|несогласован|не совпада|расходится с", re.I)
+_UNTEST = re.compile(r"непровер|нельзя провер|невозможно провер|не измерим|неизмерим|без метрик|нет метрик|"
+                     r"отсутству\w* метрик|не задан\w* (порог|значени|метрик)", re.I)
+
+
+def calibrate(issues: list[Issue]) -> int:
+    """Единые правила серьёзности поверх оценки модели (раздел 6 ТЗ: критичны непроверяемые,
+    противоречивые и неполные формулировки). Детерминированные находки не трогаем."""
+    changed = 0
+    for i in issues:
+        if i.source == "rule":
+            continue
+        text = f"{i.problem} {i.fix}"
+        new = i.severity
+        if _CONTRA.search(text) or (i.criterion == "verifiable" and _UNTEST.search(text)):
+            new = "critical"
+        elif i.criterion in ("conforming", "ranked", "modifiable") and not _CONTRA.search(text):
+            new = "minor" if i.severity != "minor" else i.severity
+        if new != i.severity:
+            i.severity_llm, i.severity = i.severity, new
+            changed += 1
+    return changed
+
+
+def make_deliverables(doc: Document, llm: BaseLLM, reqs: list[Requirement], set_issues: list[Issue],
+                      coverage: list[dict]) -> dict:
+    """Исправленные формулировки, тест-кейсы Given/When/Then и матрица трассировки."""
+    log("[4+] Исправления, тест-кейсы и матрица трассировки…")
+    by_id = {r.id: r for r in reqs}
+    lines = []
+    for r in reqs:
+        for i in r.issues:
+            if i.severity in ("critical", "major"):
+                lines.append(f"- {r.id} ({r.doc_id or '—'}): [{i.severity}] {i.problem}")
+    for i in set_issues:
+        if i.severity in ("critical", "major"):
+            for rid in i.requirement_ids:
+                lines.append(f"- {rid}: [{i.severity}] {i.problem}")
+    cov = {str(c.get("requirement_id")): c for c in coverage}
+    uncovered = [r for r in reqs if r.type in ("functional", "api", "nonfunctional", "data")
+                 and not (cov.get(r.id) or {}).get("covered_by")]
+    unc_block = "\n".join(f"- {r.id} ({r.doc_id or '—'}): {r.summary}" for r in uncovered)
+    data = llm.complete_json("deliverables", prompts.SYSTEM,
+                             prompts.deliverables_prompt(doc.numbered_text(), _reqs_block(reqs),
+                                                         "\n".join(lines[:80]) or "—", unc_block))
+    rewrites = [{"requirement_id": w["requirement_id"], "new_text": str(w.get("new_text", "")).strip()}
+                for w in (data.get("rewrites") or []) if isinstance(w, dict)
+                and w.get("requirement_id") in by_id and str(w.get("new_text", "")).strip()][:25]
+    tests = []
+    for n, t in enumerate([t for t in (data.get("tests") or []) if isinstance(t, dict)][:15], start=1):
+        tests.append({"id": f"TC-{n:02d}", "title": str(t.get("title", "")),
+                      "requirement_ids": [x for x in (t.get("requirement_ids") or []) if x in by_id],
+                      "given": str(t.get("given", "")), "when": str(t.get("when", "")), "then": str(t.get("then", ""))})
+    trace = []
+    for r in reqs:
+        if r.type not in ("functional", "api", "nonfunctional", "data", "integration"):
+            continue
+        acc = [x for x in ((cov.get(r.id) or {}).get("covered_by") or []) if x in by_id]
+        tcs = [t["id"] for t in tests if r.id in t["requirement_ids"]]
+        defects = len(r.issues) + sum(1 for i in set_issues if r.id in i.requirement_ids)
+        status = "covered" if acc else ("test_proposed" if tcs else "uncovered")
+        trace.append({"requirement_id": r.id, "doc_id": r.doc_id, "acceptance": acc, "tests": tcs,
+                      "defects": defects, "status": status})
+    log(f"      исправлений: {len(rewrites)}, тест-кейсов: {len(tests)}, строк трассировки: {len(trace)}")
+    return {"rewrites": rewrites, "tests": tests, "trace": trace}
+
+
+def fixed_document(doc: Document, reqs: list[Requirement], rewrites: list[dict]) -> str:
+    """Копия документа, в которой однострочные требования заменены исправленными формулировками."""
+    by_id = {r.id: r for r in reqs}
+    out = [l.text for l in doc.lines]
+    for w in rewrites:
+        r = by_id[w["requirement_id"]]
+        if r.line_start is None or r.line_start != r.line_end:
+            continue
+        old = out[r.line_start - 1]
+        if old.lstrip().startswith("|"):
+            continue  # строки таблиц не переписываем: исправление есть в отчёте
+        m = re.match(r"^(\s*(?:[*\-•]|\d+[.)])\s+(?:\*\*[^*]+\*\*\s*)?)", old)
+        out[r.line_start - 1] = (m.group(1) if m else "") + w["new_text"] + f"  <!-- исправлено агентом: {r.id} -->"
+    return "\n".join(out) + "\n"
+
+
 def make_verdict(llm: BaseLLM, reqs: list[Requirement], set_issues: list[Issue]) -> dict:
     log("[4/4] Итог и приоритеты исправлений…")
     compact = {
@@ -286,24 +480,42 @@ def make_verdict(llm: BaseLLM, reqs: list[Requirement], set_issues: list[Issue])
     return v
 
 
-def run(doc: Document, llm: BaseLLM, batch: int = 10, critic: bool = True) -> RunResult:
+def run(doc: Document, llm: BaseLLM, batch: int = 10, critic: bool = True, runs: int = 2,
+        extras: bool = True, segmentation: str = "auto") -> RunResult:
     t0 = time.time()
     hits = run_rules(doc)
     log(f"[0/4] Документ: {doc.name}, строк: {len(doc.lines)}, срабатываний правил: {len(hits)}")
-    reqs = extract(doc, llm)
+    reqs, seg_mode = extract(doc, llm, segmentation)
     if not reqs:
         raise RuntimeError("Модель не выделила ни одного требования — проверьте документ/модель.")
     check_each(doc, llm, reqs, hits, batch=batch)
-    set_issues, coverage = check_set(doc, llm, reqs, hits)
+    if runs > 1:
+        set_issues, coverage = check_set_consistent(doc, llm, reqs, hits, runs=runs)
+    else:
+        set_issues, coverage = check_set(doc, llm, reqs, hits)
     add_crosschecks(doc, reqs, set_issues)
+    n_rule = add_rule_issues(doc, reqs, set_issues, hits) + add_coverage_issue(doc, reqs, set_issues, coverage)
+    if n_rule:
+        log(f"      из правил шаблона и покрытия: {n_rule}")
     if critic:
         try:
             critic_pass(doc, llm, reqs, set_issues)
         except LLMError as e:  # второй проход — улучшение, а не обязательный шаг
             log(f"      критический проход пропущен: {e}")
+    n_cal = calibrate(_all_issues(reqs, set_issues))
+    if n_cal:
+        log(f"      серьёзность откалибрована по единым правилам: {n_cal}")
+    for r in reqs:
+        r.issues.sort(key=lambda i: SEV_ORDER[i.severity])
     set_issues.sort(key=lambda i: SEV_ORDER[i.severity])
+    extra = {}
+    if extras:
+        try:
+            extra = make_deliverables(doc, llm, reqs, set_issues, coverage)
+        except LLMError as e:
+            log(f"      материалы (исправления/тест-кейсы) пропущены: {e}")
     verdict = make_verdict(llm, reqs, set_issues)
-    return RunResult(reqs, set_issues, coverage, hits, verdict, t0, time.time())
+    return RunResult(reqs, set_issues, coverage, hits, verdict, t0, time.time(), seg_mode, extra)
 
 
 def to_json(res: RunResult) -> dict:
@@ -313,4 +525,6 @@ def to_json(res: RunResult) -> dict:
         "coverage": res.coverage,
         "rule_hits": [asdict(h) for h in res.rule_hits],
         "verdict": res.verdict,
+        "segmentation": res.segmentation,
+        "extras": res.extras,
     }

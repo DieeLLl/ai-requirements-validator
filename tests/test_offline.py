@@ -45,11 +45,16 @@ class MockLLM(BaseLLM):
                     {"criterion": "correct", "severity": "critical", "quote": "GET",
                      "problem": "Сохранение через GET.", "fix": "PUT."}]},
             ]}
-        if stage == "set":
+        if stage.startswith("set"):
             return {"issues": [{"criterion": "consistent", "severity": "critical", "requirement_ids": ["R-02", "R-03"],
                                 "quotes": ["Месяц определяется по дате совершения покупки", "Февральский счётчик вырос на 4 000 ₸"],
                                 "problem": "Ф-2 vs приёмка 2", "fix": "Исправить"}],
                     "coverage": [{"requirement_id": "R-01", "covered_by": [], "note": "нет границ"}]}
+        if stage == "deliverables":
+            return {"rewrites": [{"requirement_id": "R-02", "new_text": "Месяц определяется по дате проведения покупки (Asia/Almaty)."},
+                                 {"requirement_id": "R-99", "new_text": "несуществующее требование"}],
+                    "tests": [{"requirement_ids": ["R-01"], "title": "Граница 1 000", "given": "карта KZT",
+                               "when": "порог 1 000", "then": "сохранено"}]}
         if stage == "critic":
             return {"issues": [
                 {"criterion": "complete", "severity": "major", "requirement_ids": [],
@@ -83,8 +88,11 @@ class OfflineTest(unittest.TestCase):
     def test_pipeline(self):
         doc = load(DOC)
         llm = MockLLM(model="mock")
-        res = run(doc, llm)
+        res = run(doc, llm, segmentation="llm")
         self.assertEqual(len(res.requirements), 4)
+        self.assertEqual([x["requirement_id"] for x in res.extras["rewrites"]], ["R-02"])   # чужой ID отброшен
+        self.assertEqual(res.extras["tests"][0]["id"], "TC-01")
+        self.assertTrue(any(i.votes == "2/2" for i in res.set_issues if i.source == "llm"))  # 2 прогона совпали
         rules = {i.problem.split(" ")[0] for i in res.set_issues if i.source == "rule"}
         self.assertTrue(any("единиц" in i.problem for i in res.set_issues if i.source == "rule"))
         self.assertTrue(any("amount" in i.problem for i in res.set_issues if i.source == "rule"))
@@ -160,6 +168,43 @@ class CrossCheckTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             p = Path(d, "ok.md"); p.write_text(spec, encoding="utf-8")
             self.assertEqual(run_crosschecks(load(p)), [])
+
+
+class StabilityTest(unittest.TestCase):
+    def test_segmentation_is_deterministic_and_complete(self):
+        from validator.segment import segment
+        runs = {tuple((u.line, u.doc_id, u.quote) for u in segment(load(DOC))) for _ in range(3)}
+        self.assertEqual(len(runs), 1)                       # одинаково при каждом запуске
+        units = segment(load(DOC))
+        ids = {u.doc_id for u in units}
+        for must in ["Ф-1", "Ф-2", "Ф-3", "Ф-4", "КП-1", "КП-2", "КП-3", "REST type", "Статус 200",
+                     "Query-параметры: amount", "Ответ: amount", "Особые правила, п. 1"]:
+            self.assertIn(must, ids)
+        self.assertFalse(any(u.doc_id in ("Author", "Developer", "Framework") for u in units))  # служебные поля
+        doc = load(DOC)
+        self.assertTrue(all(doc.locate(u.quote).exact for u in units))  # каждая цитата находится точно
+
+    def test_calibration_rules(self):
+        from validator.pipeline import Issue, calibrate
+        a = Issue("correct", "major", "q", "Требование противоречит критерию приёмки КП-2.", "Согласовать.")
+        b = Issue("verifiable", "major", "q", "Требование непроверяемо: нет метрик и процентиля.", "Добавить SLA.")
+        c = Issue("conforming", "critical", "q", "Не заполнено поле Swagger.", "Заполнить.")
+        d = Issue("consistent", "major", "q", "Разные единицы.", "Одна единица.", source="rule")
+        self.assertEqual(calibrate([a, b, c, d]), 3)
+        self.assertEqual((a.severity, b.severity, c.severity, d.severity), ("critical", "critical", "minor", "major"))
+        self.assertEqual(a.severity_llm, "major")
+
+    def test_fixed_document_keeps_markup(self):
+        from validator.pipeline import fixed_document, segment_deterministic
+        doc = load(DOC)
+        reqs = segment_deterministic(doc)
+        f2 = next(r for r in reqs if r.doc_id == "Ф-2")
+        row = next(r for r in reqs if r.doc_id == "REST type")
+        out = fixed_document(doc, reqs, [{"requirement_id": f2.id, "new_text": "Новый текст."},
+                                         {"requirement_id": row.id, "new_text": "PUT"}]).splitlines()
+        self.assertTrue(out[f2.line_start - 1].startswith("* **Ф-2.** Новый текст."))
+        self.assertEqual(out[row.line_start - 1], doc.lines[row.line_start - 1].text)  # таблицу не ломаем
+        self.assertEqual(len(out), len(doc.lines))
 
 
 class RegressionTest(unittest.TestCase):

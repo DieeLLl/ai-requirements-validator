@@ -32,6 +32,16 @@ def crit_name(key: str, table: dict) -> str:
 SRC_RU = {"llm": "LLM", "rule": "правило", "critic": "2-й проход"}
 
 
+def _sev(i: Issue) -> str:
+    s = SEV_RU[i.severity]
+    return s + (f" ¹" if i.severity_llm and i.severity_llm != i.severity else "")
+
+
+def _src(i: Issue) -> str:
+    s = SRC_RU.get(i.source, i.source)
+    return s + (f" ({i.votes})" if i.votes else "")
+
+
 def _loc(i: Issue) -> str:
     return esc(i.location) + ("" if i.verified else " ⚠︎")
 
@@ -65,6 +75,8 @@ def render(doc: Document, res: RunResult, llm: BaseLLM, agent_commit: str, cmdli
          f", temperature={llm.temperature}" +
          (" (не ответили: " + ", ".join(f"`{esc(m)}`" for m in llm.models_failed) +
           "; агент автоматически переключился на запасную модель)" if llm.models_failed else "")),
+        ("Нарезка требований", "по структуре документа, без LLM (детерминированно)" if res.segmentation == "code"
+         else "моделью (структура документа не распознана)"),
         ("Вызовов модели", f"{len(llm.stats)} (токены: вход {tokens_in or '—'}, выход {tokens_out or '—'})"),
         ("Версия агента", f"v{__version__}, коммит `{esc(agent_commit)}`"),
         ("Команда запуска", f"`{esc(cmdline)}`"),
@@ -112,7 +124,7 @@ def render(doc: Document, res: RunResult, llm: BaseLLM, agent_commit: str, cmdli
         w("| # | Критерий | Серьёзность | Место и цитата | Дефект | Как исправить |")
         w("| :-: | :--- | :--- | :--- | :--- | :--- |")
         for k, i in enumerate(r.issues, start=1):
-            w(f"| {k} | {esc(crit_name(i.criterion, REQ_CRITERIA))} | {SEV_RU[i.severity]} | "
+            w(f"| {k} | {esc(crit_name(i.criterion, REQ_CRITERIA))} | {_sev(i)} | "
               f"{_loc(i)}: «{esc(i.quote)}» | {esc(i.problem)} | {esc(i.fix)} |")
         w("")
     ok = [r.id for r in reqs if r.status == "ok"]
@@ -130,8 +142,8 @@ def render(doc: Document, res: RunResult, llm: BaseLLM, agent_commit: str, cmdli
             places = [f"{_loc(i)}: «{esc(i.quote)}»"] if i.quote else [esc(i.location)]
             places += [f"{esc(q['location'])}{'' if q['verified'] else ' ⚠︎'}: «{esc(q['quote'])}»"
                        for q in i.extra_quotes]
-            w(f"| S-{k:02d} | {esc(crit_name(i.criterion, SET_CRITERIA))} | {SEV_RU[i.severity]} | "
-              f"{SRC_RU.get(i.source, i.source)} | {', '.join(i.requirement_ids) or 'документ'} | {'<br>'.join(places)} | {esc(i.problem)} | "
+            w(f"| S-{k:02d} | {esc(crit_name(i.criterion, SET_CRITERIA))} | {_sev(i)} | "
+              f"{_src(i)} | {', '.join(i.requirement_ids) or 'документ'} | {'<br>'.join(places)} | {esc(i.problem)} | "
               f"{esc(i.fix)} |")
     else:
         w("Дефектов уровня набора не выявлено.")
@@ -202,6 +214,38 @@ def render(doc: Document, res: RunResult, llm: BaseLLM, agent_commit: str, cmdli
             w(f"{f.get('priority', '•')}. {esc(f.get('action', ''))}" + (f" — *{ids}*" if ids else ""))
         w("")
 
+    ex = res.extras or {}
+    by_id = {r.id: r for r in reqs}
+    if ex.get("rewrites"):
+        w("## Приложение А. Предлагаемые исправления требований\n")
+        w("Формулировки подготовлены агентом по найденным критичным и существенным дефектам. "
+          "«<уточнить: …>» — значение, которого нет в документе: его должен задать владелец требования.\n")
+        w("| ID | ID в документе | Место | Было | Стало |\n| :--- | :--- | :--- | :--- | :--- |")
+        for x in ex["rewrites"]:
+            r = by_id[x["requirement_id"]]
+            w(f"| {r.id} | {esc(r.doc_id) or '—'} | {esc(r.location)} | «{esc(r.quote)}» | {esc(x['new_text'])} |")
+        w("")
+    if ex.get("tests"):
+        w("## Приложение Б. Тест-кейсы (Given / When / Then)\n")
+        w("| ID | Проверяет | Название | Given (дано) | When (действие) | Then (ожидаемый результат) |")
+        w("| :--- | :--- | :--- | :--- | :--- | :--- |")
+        for t in ex["tests"]:
+            w(f"| {t['id']} | {', '.join(t['requirement_ids']) or '—'} | {esc(t['title'])} | {esc(t['given'])} | "
+              f"{esc(t['when'])} | {esc(t['then'])} |")
+        w("")
+    if ex.get("trace"):
+        st = {"covered": "✅ есть критерий приёмки", "test_proposed": "🧪 предложен тест-кейс",
+              "uncovered": "❌ не покрыто"}
+        w("## Приложение В. Матрица трассировки\n")
+        w("| Требование | ID в документе | Критерии приёмки | Тест-кейсы | Дефектов | Статус |")
+        w("| :--- | :--- | :--- | :--- | :-: | :--- |")
+        for t in ex["trace"]:
+            w(f"| {t['requirement_id']} | {esc(t['doc_id']) or '—'} | {', '.join(t['acceptance']) or '—'} | "
+              f"{', '.join(t['tests']) or '—'} | {t['defects']} | {st[t['status']]} |")
+        cnt = Counter(t["status"] for t in ex["trace"])
+        w(f"\nПокрытие: критериями приёмки — {cnt['covered']} из {len(ex['trace'])}; "
+          f"предложены тест-кейсы ещё для {cnt['test_proposed']}; не покрыто — {cnt['uncovered']}.\n")
+
     w("---\n")
     w("### Как читать отчёт\n")
     w("- Место указывается как номер строки исходного файла (для PDF — также страница) и раздел документа.\n"
@@ -211,5 +255,9 @@ def render(doc: Document, res: RunResult, llm: BaseLLM, agent_commit: str, cmdli
       "- Источник замечания к набору: «LLM» — проверка набора моделью; «правило» — детерминированная перекрёстная "
       "проверка без LLM (единицы, типы полей, HTTP-семантика, коды ответов); «2-й проход» — независимый "
       "повторный просмотр моделью по чек-листу типовых дефектов (принимается только с подтверждённой цитатой).\n"
+      "- «(2/2)» после источника — в скольких независимых прогонах проверки набора повторилась находка "
+      "(самосогласованность); находки «1/2» менее устойчивы.\n"
+      "- «¹» — серьёзность приведена к единым правилам кодом (противоречие или непроверяемость — критично, "
+      "оформление — незначительно); исходная оценка модели сохранена в JSON (severity_llm).\n"
       "- Полные данные прогона (JSON) сохранены рядом с отчётом.")
     return "\n".join(out) + "\n"

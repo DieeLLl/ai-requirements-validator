@@ -42,6 +42,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("output", nargs="?", help="файл отчёта (.md); рядом сохраняется .json")
     ap.add_argument("--batch", type=int, default=10, help="требований в одном запросе проверки (по умолч. 10)")
     ap.add_argument("--no-critic", action="store_true", help="без второго (критического) прохода модели")
+    ap.add_argument("--runs", type=int, default=2,
+                    help="сколько раз независимо проверять набор (самосогласованность), по умолч. 2")
+    ap.add_argument("--no-extras", action="store_true",
+                    help="без исправлений, тест-кейсов и матрицы трассировки")
+    ap.add_argument("--segmentation", choices=["auto", "code", "llm"], default="auto",
+                    help="нарезка требований: по структуре (code), моделью (llm) или auto (по умолч.)")
     ap.add_argument("--env", default=".env", help="путь к .env (по умолч. ./.env)")
     ap.add_argument("--list-models", action="store_true", help="показать доступные модели Gemini и выйти")
     ap.add_argument("--version", action="version", version=f"req-validator {__version__}")
@@ -64,6 +70,8 @@ def main(argv: list[str] | None = None) -> int:
         ap.error("нужно указать путь к документу и путь к отчёту")
     if args.batch < 1:
         ap.error("--batch должен быть не меньше 1")
+    if not 1 <= args.runs <= 5:
+        ap.error("--runs должен быть от 1 до 5")
     src, out = Path(args.input), Path(args.output)
     if src.exists() and not src.is_file():
         ap.error(f"{src} — это папка, а нужен файл документа")
@@ -82,7 +90,8 @@ def main(argv: list[str] | None = None) -> int:
 
     log(f"Модель: {llm.provider} / {llm.model}")
     try:
-        res = run(doc, llm, batch=args.batch, critic=not args.no_critic)
+        res = run(doc, llm, batch=args.batch, critic=not args.no_critic, runs=args.runs,
+                  extras=not args.no_extras, segmentation=args.segmentation)
     except LLMError as e:
         log(f"Ошибка LLM: {e}")
         if "SERVICE_DISABLED" in str(e):
@@ -102,12 +111,19 @@ def main(argv: list[str] | None = None) -> int:
                        "provider": llm.provider, "agent_version": __version__, "commit": git_commit(),
                        "calls": [s.__dict__ for s in llm.stats]}
     out.with_suffix(".json").write_text(json.dumps(raw, ensure_ascii=False, indent=2), encoding="utf-8")
+    fixed_path = None
+    if res.extras.get("rewrites") and doc.fmt in ("Markdown", "Text"):
+        from validator.pipeline import fixed_document
+        fixed_path = out.with_name(out.stem + "_fixed_requirements.md")
+        fixed_path.write_text(fixed_document(doc, res.requirements, res.extras["rewrites"]), encoding="utf-8")
 
     n = sum(len(r.issues) for r in res.requirements) + len(res.set_issues)
     log(f"Готово: {len(res.requirements)} требований, {n} нарушений "
         f"(критичных: {res.verdict.get('critical_count', 0)}).")
     log(f"Отчёт: {out.resolve()}")
     log(f"JSON:  {out.with_suffix('.json').resolve()}")
+    if fixed_path:
+        log(f"Исправленные требования: {fixed_path.resolve()}")
     return 0
 
 
