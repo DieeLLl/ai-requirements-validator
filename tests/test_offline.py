@@ -192,8 +192,28 @@ class CrossCheckTest(unittest.TestCase):
             self.assertFalse({"nfr_unmeasurable", "acceptance_month_mismatch", "db_field_not_in_data"} & rules)
         if DOC.exists():   # на документе организаторов — ровно по одной находке каждого вида
             got = [f.rule for f in run_crosschecks(load(DOC))]
-            for r in ("nfr_unmeasurable", "acceptance_month_mismatch", "db_field_not_in_data"):
+            for r in ("nfr_unmeasurable", "acceptance_month_mismatch", "db_field_not_in_data",
+                      "method_purpose_conflict", "missing_read_method", "limit_vs_independent",
+                      "notification_no_template", "flag_behavior_undefined"):
                 self.assertEqual(got.count(r), 1, r)
+            self.assertEqual(got.count("scenario_not_in_acceptance"), 2)   # Ф-2 (возврат, снятие) и Ф-4
+
+    def test_rules_quiet_when_documented(self):
+        """Правила 11–16 молчат, если документ закрывает соответствующий пробел."""
+        from validator.crosscheck import run_crosschecks
+        spec = ("# Т\n## Функциональные требования\n* **Ф-1.** Клиент получает push не более одного раза за месяц.\n"
+                "* **Ф-2.** Возврат уменьшает расходы.\nТекст push-уведомления: «Расходы достигли порога».\n"
+                "Если уведомление выключено, порог не проверяется.\n"
+                "## Критерии приемки\n| Условие | Действие | Результат |\n| --- | --- | --- |\n"
+                "| Покупка | Возврат покупки | Расходы уменьшены |\n"
+                "## API\n| Поле | Значение |\n| --- | --- |\n| **Description** | Сохранение порога |\n"
+                "| Parameter | Format | Mandatory | Logic |\n| --- | --- | --- | --- |\n"
+                "| `amount` | integer | Да | 1–10 |\n| `enabled` | integer | Да | 0 или 1 |\n")
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d, "ok.md"); p.write_text(spec, encoding="utf-8")
+            got = {f.rule for f in run_crosschecks(load(p))}
+        self.assertFalse(got & {"method_purpose_conflict", "missing_read_method", "limit_vs_independent",
+                                "notification_no_template", "flag_behavior_undefined", "scenario_not_in_acceptance"}, got)
 
 
 class StabilityTest(unittest.TestCase):

@@ -299,8 +299,11 @@ def add_rule_issues(doc: Document, reqs: list[Requirement], set_issues: list[Iss
         text = problem.format(f=h.fragment.strip(), m=h.message)
         ln = doc.lines[h.line_no - 1].text
         kw = [w for w in re.findall(r"[A-Za-zА-Яа-яЁё]{4,}", h.fragment.lower())][:3] or [h.fragment.lower()]
-        if _duplicate(doc, set(range(h.line_no - 4, h.line_no + 2)), kw + ["заполн", "пуст", "не указан", "шаблон"],
-                      _all_issues(reqs, set_issues)):
+        existing = _all_issues(reqs, set_issues)
+        # общие слова («не указан», «пуст») — только на той же строке, иначе соседние пустые поля
+        # (Prod и Swagger) гасили друг друга; слова из самого фрагмента — в окне вокруг строки
+        if _duplicate(doc, set(range(h.line_no - 4, h.line_no + 2)), kw, existing) or \
+                _duplicate(doc, {h.line_no}, ["заполн", "пуст", "не указан", "шаблон"], existing):
             continue
         quote = re.sub(r"\s+", " ", re.sub(r"[*`|]+", " ", ln)).strip()[:140]
         k = h.line_no - 2

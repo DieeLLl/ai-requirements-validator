@@ -10,7 +10,12 @@
   * код ответа упомянут, но нигде не описан;
   * нефункциональное требование со сроком/скоростью без условий измерения;
   * критерий приёмки относит операцию не к тому месяцу, который задаёт правило «месяц по дате …»;
-  * поле API сохраняется в БД (столбец «DB field»), но не перечислено в «Требованиях к данным».
+  * поле API сохраняется в БД (столбец «DB field»), но не перечислено в «Требованиях к данным»;
+  * назначение метода одновременно «сохранение» и «чтение»; требуемое чтение без метода чтения в API;
+  * лимит «не более N за период» и правило «независимо от истории» для того же события;
+  * уведомление отправляется, но его текст/шаблон не определён;
+  * признак включения (0/1) без описания поведения при выключенном признаке;
+  * сценарии из функциональных требований (возврат, отмена, изменение…), не покрытые критериями приёмки.
 Каждая находка ссылается на конкретные строки документа.
 """
 from __future__ import annotations
@@ -299,4 +304,126 @@ def run_crosschecks(doc: Document) -> list[Finding]:
                     f"Добавить «{cells[desc].lower()}» в «Требования к данным» (тип, допустимые значения, значение "
                     f"по умолчанию) или убрать DB field из спецификации API.",
                     [cells[name].lower(), cells[desc].lower()[:12]], dedupe_lines=[data_lines[0].no]))
+    def fid(l) -> str:
+        m = re.search(r"\b([ФF]-?\d+|FR-?\d+|R-?\d+)\b", l.text)
+        return m.group(1) if m else f"строка {l.no}"
+    func = [l for l in L if not HEAD.match(l.text) and l.text.strip() and
+            re.search(r"(?<!не)функциональн", (l.section or "").lower())]
+
+    # 11. Назначение метода одновременно «запись» и «чтение»
+    WRITE = r"сохранени|запис[ьи]|изменени|обновлени|удалени|создани"
+    READ = r"чтени|получени|просмотр"
+    for l in L:
+        c = _cells(l.text) if l.text.strip().startswith("|") else []
+        if len(c) >= 2 and re.fullmatch(r"description|описание|назначение", c[0].lower()) and \
+                re.search(WRITE, c[1], re.I) and re.search(READ, c[1], re.I):
+            out.append(Finding(
+                "method_purpose_conflict", "consistent", "major", [l.no], [_short(l.text)],
+                f"Назначение метода противоречиво: в одном описании указаны и запись, и чтение («{_short(c[1], 90)}»). "
+                f"Неясно, какую операцию выполняет метод и какой ответ он возвращает.",
+                "Оставить у метода одно назначение; для второй операции описать отдельный метод.",
+                ["чтени", "назначени", "описани", "description"]))
+            break
+
+    # 12. Требуется чтение данных, а в API только метод записи
+    urls = [m.group(1) for l in L for m in re.finditer(r"/[\w/{}.-]*?/(\w+)\b`?", l.text)
+            if re.search(r"request url|url|endpoint|curl", l.text, re.I)]
+    names = {u.lower() for u in urls}
+    write_only = names and all(re.match(r"(save|set|update|create|delete|put|post|add|remove)", n) for n in names)
+    need_read = next((l for l in L if not l.text.strip().startswith("|") and
+                      re.search(r"(чита\w*|получа\w*|отобража\w*)\s+(и\s+\w+\s+)?(настро|данн|порог|параметр)", l.text, re.I)), None)
+    if write_only and need_read:
+        out.append(Finding(
+            "missing_read_method", "complete", "critical", [need_read.no],
+            [_short(need_read.text)],
+            "Требование предусматривает чтение данных, но в спецификации API описан только метод записи "
+            f"({', '.join(sorted(set(urls)))}). Клиент не сможет получить текущие настройки для отображения.",
+            "Добавить метод чтения (например, GET /…/getLimit) с параметрами, ответом и кодами ошибок.",
+            ["чтени", "читает", "получени", "метод чтения"]))
+
+    # 13. Лимит «не более N за период» и правило «независимо от истории» для того же события
+    lim = next((l for l in func if re.search(r"(максимум|не более|не чаще)\s+(\w+\s+){0,3}?(за|в)\s+(календарн\w+\s+)?"
+                                            r"(месяц|день|сутки|недел)", l.text, re.I)), None)
+    if lim:
+        nouns = {w for w in re.findall(r"[a-zа-яё]{4,}", lim.text.lower())}
+        ind = next((l for l in func if l.no != lim.no and re.search(r"независимо от", l.text, re.I) and
+                    nouns & set(re.findall(r"[a-zа-яё]{4,}", l.text.lower())) - {"порог", "сумма", "карты", "клиент"}),
+                   None)
+        if ind:
+            out.append(Finding(
+                "limit_vs_independent", "consistent", "critical", [lim.no, ind.no], [_short(lim.text), _short(ind.text)],
+                f"{fid(lim)} ограничивает событие (не более N за период), а {fid(ind)} требует того же события "
+                f"«независимо от истории». Неясно, действует ли лимит после изменения настройки: если уведомление "
+                f"в этом периоде уже было, будет ли повторное.",
+                f"Согласовать {fid(lim)} и {fid(ind)}: явно указать, сбрасывается ли лимит при изменении настройки, "
+                f"и добавить критерий приёмки на этот случай.",
+                [fid(lim).lower(), fid(ind).lower(), "один push", "максимум", "повторн", "независимо"]))
+
+    # 14. Уведомление отправляется, но текст/шаблон не определён
+    notif = next((l for l in func if re.search(r"\bpush\b|пуш|\bsms\b|смс|e-?mail|письм|уведомлени", l.text, re.I) and
+                  re.search(r"получа|отправ|приход|направ", l.text, re.I)), None)
+    has_tpl = any(re.search(r"(текст|шаблон|содержани\w*|формат)\s+(\w+\s+)?(push|пуш|sms|смс|уведомлени|сообщени|письм)",
+                            l.text, re.I) for l in L)
+    if notif and not has_tpl:
+        out.append(Finding(
+            "notification_no_template", "complete", "major", [notif.no], [_short(notif.text)],
+            "Уведомление отправляется, но его текст не определён: нет шаблона, набора полей и правил маскирования "
+            "данных карты. Тестировщик не сможет проверить содержимое уведомления.",
+            "Добавить шаблон текста уведомления с примером, перечнем подставляемых полей, форматом суммы и правилом "
+            "маскирования номера карты.",
+            ["текст", "шаблон", "маск"]))
+
+    # 15. Признак включения (0/1) без описания поведения при выключенном признаке
+    flag_row, mand_rows = None, []
+    for l in L:
+        t = l.text.strip()
+        if not t.startswith("|") or set(t) <= set("|:- "):
+            continue
+        c = [x.lower() for x in _cells(t)]
+        is_flag = any(re.fullmatch(r"0 или 1|0/1|true/false|boolean|bool", x) for x in c) or \
+            bool(c and re.fullmatch(r"`?(enabled|active|is_?\w+|включено)`?", c[0]))
+        mand = any(x in ("да", "yes", "y", "обязательно") for x in c)
+        if is_flag and mand and not flag_row:
+            flag_row = l
+        elif mand and not is_flag:
+            mand_rows.append(l)
+    other_req = min((l for l in mand_rows if flag_row and abs(l.no - flag_row.no) <= 6),
+                    key=lambda l: abs(l.no - flag_row.no), default=None) if flag_row else None
+    described = any(re.search(r"при\s+(выключенн|отключенн)|если\s+(\w+\s+)?(выключ|отключ)|=\s*0\b|значени\w+\s+0\b",
+                              l.text, re.I) for l in L if not l.text.strip().startswith("|"))
+    if flag_row and other_req and not described:
+        fname = _cells(flag_row.text)[0]
+        oname = _cells(other_req.text)[0]
+        out.append(Finding(
+            "flag_behavior_undefined", "complete", "major", [flag_row.no, other_req.no],
+            [_short(flag_row.text), _short(other_req.text)],
+            f"Для признака «{fname}» не описано поведение при выключенном значении (0): обязателен ли тогда "
+            f"«{oname}», сохраняется ли прежнее значение, отправляются ли уведомления.",
+            f"Описать сценарий выключения: допустимые значения «{oname}» при «{fname}»=0, что хранится и что "
+            f"возвращает метод; добавить критерий приёмки.",
+            ["выключ", "отключ", "=0", "= 0"]))
+
+    # 16. Сценарии из функциональных требований, не покрытые критериями приёмки
+    acc_text, in_acc = "", False
+    for l in L:
+        h = HEAD.match(l.text)
+        if h:
+            in_acc = bool(re.search(r"критери\w*\s+при[её]м", h.group(1), re.I))
+            continue
+        if in_acc:
+            acc_text += " " + l.text.lower()
+    if acc_text.strip():
+        SCEN = {"возврат": r"возврат", "отмена": r"отмен", "повторная доставка": r"повторн",
+                "изменение настройки": r"изменени", "удаление": r"удалени", "снятие наличных": r"сняти",
+                "перевод": r"перевод"}
+        for l in func:
+            miss = [name for name, rx in SCEN.items() if re.search(rx, l.text, re.I) and
+                    not re.search(rx[:5], acc_text)]
+            if miss:
+                out.append(Finding(
+                    "scenario_not_in_acceptance", "verifiable", "major", [l.no], [_short(l.text)],
+                    f"Сценарии из {fid(l)} не покрыты критериями приёмки: {', '.join(miss)}. Граничные случаи "
+                    f"(например, после уже отправленного уведомления или в закрытом периоде) не описаны и не проверяются.",
+                    f"Добавить критерии приёмки для сценариев «{', '.join(miss)}» из {fid(l)}, включая граничные случаи.",
+                    ["покры"] + miss, dedupe_lines=[l.no]))
     return out
